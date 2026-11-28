@@ -392,6 +392,13 @@ def _string_keys(book: dict) -> dict:
     return {side: {str(price): size for price, size in levels.items()} for side, levels in book.items()}
 
 
+def _decimal_keys(levels):
+    # to_dict() writes price keys as strings, and the book would sort them as text
+    if not levels:
+        return levels
+    return {Decimal(price) if isinstance(price, str) else price: level for price, level in levels.items()}
+
+
 cdef class OrderBook:
     cdef readonly str exchange
     cdef readonly str symbol
@@ -418,7 +425,7 @@ cdef class OrderBook:
 
     @staticmethod
     def from_dict(data: dict) -> OrderBook:
-        ob = OrderBook(data['exchange'], data['symbol'], bids=data['book'][BID], asks=data['book'][ASK])
+        ob = OrderBook(data['exchange'], data['symbol'], bids=_decimal_keys(data['book'][BID]), asks=_decimal_keys(data['book'][ASK]))
         ob.timestamp = data['timestamp']
         if 'delta' in data:
             ob.delta = data['delta']

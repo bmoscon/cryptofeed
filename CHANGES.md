@@ -2,6 +2,7 @@
 
 ### 3.0.6
 * Bugfix: Bitget `1M` candles stop at the start of the next calendar month instead of 30 days after they open
+* Bugfix: `OrderBook.from_dict` converts the string price keys written by `to_dict()` back to Decimal, so the restored book is sorted by price, not as text
 
 ### 3.0.5 (2026-11-18)
 * Bugfix: Remove withdrawn venue quotes from NBBO when an order-book side becomes empty
