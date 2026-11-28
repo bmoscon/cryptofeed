@@ -6,6 +6,7 @@ associated with this software.
 '''
 import asyncio
 import logging
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Dict, Optional, Tuple
 from collections import defaultdict
@@ -316,12 +317,20 @@ class CryptoDotCom(Feed):
             else:
                 self._candles[symbol] = c.raw
 
+    def _candle_stop(self, start: float, interval: str) -> float:
+        if interval == '1M':
+            # 1M bars open at 00:00 UTC on the 1st and run for a calendar month
+            opened = datetime.fromtimestamp(start, tz=timezone.utc)
+            year, month = (opened.year + 1, 1) if opened.month == 12 else (opened.year, opened.month + 1)
+            return opened.replace(year=year, month=month).timestamp() - 1
+        return start + timedelta_str_to_sec(interval) - 1
+
     def _build_candle(self, symbol: str, interval: str, entry: dict, closed: bool) -> Candle:
         start = entry['t'] / 1000
         return Candle(self.id,
                       symbol,
                       start,
-                      start + timedelta_str_to_sec(interval) - 1,
+                      self._candle_stop(start, interval),
                       interval,
                       None,
                       Decimal(entry['o']),

@@ -2,6 +2,7 @@
 
 ### 3.0.6
 * Bugfix: Bitget `1M` candles stop at the start of the next calendar month instead of 30 days after they open
+* Bugfix: Crypto.com `1M` candles end at the end of the calendar month instead of 30 days after they open
 
 ### 3.0.5 (2026-11-18)
 * Bugfix: Remove withdrawn venue quotes from NBBO when an order-book side becomes empty
