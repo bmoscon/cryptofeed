@@ -61,7 +61,11 @@ class Deribit(Feed):
                 if stype in ('option_combo', 'future_combo'):
                     continue
                 strike_price = e.get('strike')
-                strike_price = int(strike_price) if strike_price else None
+                if strike_price:
+                    # the altcoin USDC options are struck in cents (XRP_USDC-30NOV26-0d98-C is 0.98)
+                    strike_price = int(strike_price) if strike_price == int(strike_price) else strike_price
+                else:
+                    strike_price = None
                 expiry = e['expiration_timestamp'] / 1000
                 s = Symbol(base, quote, type=FUTURES if stype == 'future' else stype, option_type=otype, strike_price=strike_price, expiry_date=expiry)
                 ret[s.normalized] = e['instrument_name']

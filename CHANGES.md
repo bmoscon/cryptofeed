@@ -1,6 +1,7 @@
 ## Changelog
 
 ### 3.0.6
+* Bugfix: Deribit options with a fractional strike keep it in their symbol instead of being rounded down onto one another
 * Bugfix: Bitget `1M` candles stop at the start of the next calendar month instead of 30 days after they open
 
 ### 3.0.5 (2026-11-18)
