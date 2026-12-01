@@ -2,6 +2,7 @@
 
 ### 3.0.6
 * Bugfix: Bitget `1M` candles stop at the start of the next calendar month instead of 30 days after they open
+* Bugfix: `BookMongo` retries now keep already-encoded book documents intact instead of raising `TypeError` on the boolean `delta` field
 
 ### 3.0.5 (2026-11-18)
 * Bugfix: Remove withdrawn venue quotes from NBBO when an order-book side becomes empty
