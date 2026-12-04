@@ -89,7 +89,7 @@ class MongoCallback(BackendQueue):
         update['timestamp'] = self._datetime(update['timestamp'])
         update['receipt_timestamp'] = self._datetime(update['receipt_timestamp'])
 
-        if 'book' in update or 'delta' in update:
+        if 'book' in update or isinstance(update.get('delta'), dict):
             snapshot = 'book' in update
             source = update['book'] if snapshot else update['delta']
             return {
