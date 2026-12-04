@@ -7,6 +7,7 @@ associated with this software.
 from cryptofeed.symbols import Symbol
 from cryptofeed.util.time import timedelta_str_to_sec
 import logging
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Tuple
 import zlib
 from decimal import Decimal
@@ -30,6 +31,8 @@ class HTX(Feed):
 
     valid_candle_intervals = {'1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w', '1M', '1Y'}
     candle_interval_map = {'1m': '1min', '5m': '5min', '15m': '15min', '30m': '30min', '1h': '60min', '4h': '4hour', '1d': '1day', '1M': '1mon', '1w': '1week', '1Y': '1year'}
+    # candles open on Singapore time (UTC+8), so 1mon and 1year bars run for a calendar month or year from there
+    CANDLE_TZ = timezone(timedelta(hours=8))
     websocket_channels = {
         L2_BOOK: 'depth.step0',
         TRADES: 'trade.detail',
@@ -158,6 +161,16 @@ class HTX(Feed):
             if c.closed or not self.candle_closed_only:
                 await self.callback(CANDLES, c, timestamp)
 
+    def _candle_end(self, start: int, interval: str) -> int:
+        if interval in ('1M', '1Y'):
+            opened = datetime.fromtimestamp(start, tz=self.CANDLE_TZ)
+            if interval == '1Y':
+                year, month = opened.year + 1, opened.month
+            else:
+                year, month = (opened.year + 1, 1) if opened.month == 12 else (opened.year, opened.month + 1)
+            return int(opened.replace(year=year, month=month).timestamp()) - 1
+        return start + timedelta_str_to_sec(interval) - 1
+
     async def _candles(self, msg: dict, symbol: str, interval: str, timestamp: float):
         """
         {
@@ -177,7 +190,7 @@ class HTX(Feed):
         """
         interval = self.normalize_candle_interval[interval]
         start = int(msg['tick']['id'])
-        end = start + timedelta_str_to_sec(interval) - 1
+        end = self._candle_end(start, interval)
 
         c = Candle(
             self.id,
