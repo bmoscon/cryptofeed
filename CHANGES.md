@@ -8,6 +8,7 @@
 * Bugfix: `BookMongo` retries now keep already-encoded book documents intact instead of raising `TypeError` on the boolean `delta` field
 * Bugfix: `OrderBook.from_dict` converts the string price keys written by `to_dict()` back to Decimal, so the restored book is sorted by price, not as text
 * Bugfix: KuCoin Futures / Kraken Futures rename only the `XBT` currency itself to `BTC`, so `AIXBT` contracts are no longer listed as `AIBTC-USDT-PERP` and `AIBTC-USD-PERP`
+* Bugfix: Kraken lists Nano as `XNO-USD` / `XNO-EUR`, the symbol Binance, KuCoin, HTX, Crypto.com and Gate Futures use, instead of the old `NANO` code; the websocket still subscribes to `NANO/USD`
 
 ### 3.0.5 (2026-11-18)
 * Bugfix: Remove withdrawn venue quotes from NBBO when an order-book side becomes empty
