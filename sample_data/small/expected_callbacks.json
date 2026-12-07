@@ -124,9 +124,9 @@
     "trades": 376
   },
   "HYPERLIQUID": {
-    "l1_book": 6364,
-    "l2_book": 300,
-    "trades": 1213
+    "l1_book": 4110,
+    "l2_book": 159,
+    "trades": 652
   },
   "INDEPENDENT_RESERVE": {
     "l3_book": 478722,
