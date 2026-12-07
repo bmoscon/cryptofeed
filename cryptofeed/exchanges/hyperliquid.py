@@ -52,20 +52,30 @@ class Hyperliquid(Feed):
         header = {'Content-Type': 'application/json'}
         perps = await conn.write(address, json.dumps({'type': 'meta'}), header=header)
         spot = await conn.write(address, json.dumps({'type': 'spotMeta'}), header=header)
-        return [json.loads(perps, parse_float=Decimal), json.loads(spot, parse_float=Decimal)]
+        # HIP-3 perps trade on builder-deployed dexes, each with its own meta; the first perpDexs entry is the main dex (null)
+        dexes = await conn.write(address, json.dumps({'type': 'perpDexs'}), header=header)
+        builder = []
+        for dex in json.loads(dexes):
+            if dex is None:
+                continue
+            meta = await conn.write(address, json.dumps({'type': 'meta', 'dex': dex['name']}), header=header)
+            builder.append(json.loads(meta, parse_float=Decimal))
+        return [json.loads(perps, parse_float=Decimal), json.loads(spot, parse_float=Decimal), builder]
 
     @classmethod
     def _parse_symbol_data(cls, data: list) -> Tuple[Dict, Dict]:
         ret = {}
         info = defaultdict(dict)
-        perps, spot = data
+        perps, spot, builder = data
 
-        for entry in perps['universe']:
-            if entry.get('isDelisted'):
-                continue
-            symbol = Symbol(entry['name'], 'USD', type=PERPETUAL)
-            info['instrument_type'][symbol.normalized] = PERPETUAL
-            ret[symbol.normalized] = entry['name']
+        # HIP-3 names carry their dex prefix ('xyz:TSLA'), which keeps the same coin on two dexes apart
+        for meta in [perps, *builder]:
+            for entry in meta['universe']:
+                if entry.get('isDelisted'):
+                    continue
+                symbol = Symbol(entry['name'], 'USD', type=PERPETUAL)
+                info['instrument_type'][symbol.normalized] = PERPETUAL
+                ret[symbol.normalized] = entry['name']
 
         tokens = {token['index']: token['name'] for token in spot.get('tokens', [])}
         for entry in spot.get('universe', []):
