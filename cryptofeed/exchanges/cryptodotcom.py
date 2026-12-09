@@ -312,10 +312,11 @@ class CryptoDotCom(Feed):
             candles = self.candle_watermark.live(candles)
 
         for c in candles:
+            if not c.closed:
+                # hold the open bar, the first update of the next bar is what closes it
+                self._candles[symbol] = c.raw
             if c.closed or not self.candle_closed_only:
                 await self.callback(CANDLES, c, timestamp)
-            else:
-                self._candles[symbol] = c.raw
 
     def _candle_stop(self, start: float, interval: str) -> float:
         if interval == '1M':
