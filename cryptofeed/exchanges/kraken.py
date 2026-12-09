@@ -284,14 +284,12 @@ class Kraken(Feed):
                 if start is not None and all(c.start != start for c in candles if c.symbol == symbol):
                     LOG.warning("%s: %s candle %s was open when its connection reset and the snapshot no longer lists it, dropping it", self.id, symbol, start)
             for c in self.candle_watermark.batch(candles):
+                if not c.closed:
+                    self._hold(conn, c)
                 if c.closed or not self.candle_closed_only:
                     await self.callback(CANDLES, c, timestamp)
-                else:
-                    self._hold(conn, c)
-        elif not self.candle_closed_only:
-            for c in self.candle_watermark.live(candles):
-                await self.callback(CANDLES, c, timestamp)
         else:
+            # no close flag, so the open candle is held until the next interval or the grace period closes it
             for c in candles:
                 held = self._candle_held.get(conn.uuid, {}).get(c.symbol)
                 if held is not None and held.start < c.start:
@@ -306,6 +304,8 @@ class Kraken(Feed):
                     LOG.warning("%s: dropping an update to %s candle %s, which was already published closed", self.id, c.symbol, c.start)
                     continue
                 self._hold(conn, c)
+                if not c.closed and not self.candle_closed_only:
+                    await self.callback(CANDLES, c, timestamp)
 
     def _hold(self, conn: AsyncConnection, candle: Candle):
         self._candle_held.setdefault(conn.uuid, {})[candle.symbol] = candle
