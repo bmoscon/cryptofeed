@@ -7,6 +7,7 @@ associated with this software.
 from collections import defaultdict
 from cryptofeed.symbols import Symbol, Symbols
 import logging
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Dict, Tuple
 
@@ -240,6 +241,15 @@ class Phemex(Feed):
             if c.closed or not self.candle_closed_only:
                 await self.callback(CANDLES, c, timestamp)
 
+    def _candle_stop(self, start: int) -> int:
+        months = {'1M': 1, '1Q': 3, '1Y': 12}.get(self.candle_interval)
+        if months is None:
+            return start + self.candle_interval_map[self.candle_interval]
+        # monthly, quarterly and yearly bars follow the calendar in UTC
+        opened = datetime.fromtimestamp(start, tz=timezone.utc)
+        years, month = divmod(opened.month - 1 + months, 12)
+        return int(opened.replace(year=opened.year + years, month=month + 1).timestamp())
+
     async def _candle(self, msg: dict, timestamp: float):
         """
         {
@@ -263,7 +273,7 @@ class Phemex(Feed):
                 self.id,
                 symbol,
                 ts,
-                ts + self.candle_interval_map[self.candle_interval],
+                self._candle_stop(ts),
                 self.candle_interval,
                 None,
                 Decimal(open) / scale,
@@ -299,7 +309,7 @@ class Phemex(Feed):
                 self.id,
                 symbol,
                 ts,
-                ts + self.candle_interval_map[self.candle_interval],
+                self._candle_stop(ts),
                 self.candle_interval,
                 None,
                 Decimal(open),
