@@ -1,6 +1,7 @@
 ## Changelog
 
 ### 3.0.6
+* Bugfix: Gemini `tick_size` in the symbol info is the price increment (`quote_increment`) instead of the order quantity step
 * Bugfix: Deribit options with a fractional strike keep it in their symbol instead of being rounded down onto one another
 * Bugfix: Bitget `1M` candles stop at the start of the next calendar month instead of 30 days after they open
 * Bugfix: HTX `1M` and `1Y` candles end at the end of the calendar month or year (Singapore time) instead of 30 or 365 days after they open
