@@ -1,5 +1,6 @@
 import pytest
 
+from cryptofeed.exchanges.kraken import Kraken
 from cryptofeed.exchanges.kraken_futures import KrakenFutures
 from cryptofeed.exchanges.kucoin_futures import KuCoinFutures
 
@@ -28,3 +29,15 @@ def test_kraken_futures_renames_only_the_xbt_currency():
     symbols, _ = KrakenFutures._parse_symbol_data(data)
 
     assert symbols == {'BTC-USD-PERP': 'PF_XBTUSD', 'AIXBT-USD-PERP': 'PF_AIXBTUSD', 'BTC-USD-26Z25': 'FI_XBTUSD_261225'}
+
+
+def test_kraken_lists_nano_under_xno_like_the_other_exchanges():
+    def pair(wsname):
+        return {'wsname': wsname}
+
+    data = {'result': {'XXBTZUSD': pair('XBT/USD'), 'NANOUSD': pair('NANO/USD'), 'NANOEUR': pair('NANO/EUR'), 'NANOXBT': pair('NANO/XBT')}}
+
+    symbols, info = Kraken._parse_symbol_data(data)
+
+    assert symbols == {'BTC-USD': 'BTC/USD', 'XNO-USD': 'NANO/USD', 'XNO-EUR': 'NANO/EUR', 'XNO-BTC': 'NANO/BTC'}
+    assert info['instrument_type']['XNO-USD'] == 'spot'

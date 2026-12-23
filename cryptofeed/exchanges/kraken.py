@@ -39,6 +39,9 @@ class Kraken(Feed):
     }
     request_limit = 10
     ws_assets = {'XBT': 'BTC', 'XDG': 'DOGE'}
+    # Kraken still lists Nano under its pre-2021 code, the other exchanges use XNO.
+    # Only the normalized symbol changes, the websocket symbol stays NANO/USD.
+    std_assets = {'NANO': 'XNO'}
 
     @classmethod
     def _parse_symbol_data(cls, data: dict) -> Tuple[Dict, Dict]:
@@ -54,7 +57,7 @@ class Kraken(Feed):
             wsname = data['result'][symbol]['wsname']
             base, quote = wsname.split("/")
             native = f"{cls.ws_assets.get(base, base)}/{cls.ws_assets.get(quote, quote)}"
-            s = Symbol(*native.split("/"))
+            s = Symbol(*(cls.std_assets.get(asset, asset) for asset in native.split("/")))
             ret[s.normalized] = native
             info['instrument_type'][s.normalized] = s.type
         return ret, info
