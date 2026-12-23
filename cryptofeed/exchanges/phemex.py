@@ -65,7 +65,8 @@ class Phemex(Feed):
             base, quote = entry['displaySymbol'].split("/")
             s = Symbol(base.strip(), quote.strip(), type=stype)
             ret[s.normalized] = entry['symbol']
-            info['tick_size'][s.normalized] = entry['tickSize'] if 'tickSize' in entry else entry['quoteTickSize']
+            # spot carries the tick with its currency attached, like '0.01 USDT'
+            info['tick_size'][s.normalized] = entry['tickSize'] if 'tickSize' in entry else Decimal(entry['quoteTickSize'].split()[0])
             info['instrument_type'][s.normalized] = stype
 
             if stype == PERPETUAL and 'priceScale' not in entry:
