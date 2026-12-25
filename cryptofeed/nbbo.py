@@ -36,6 +36,8 @@ class NBBO(Callback):
     async def __call__(self, book, receipt_timestamp: float):
         update = self._update(book)
         if update is None:
+            # A later valid NBBO is a new quote, even if its prices match the old one.
+            self.last_update.pop(book.symbol, None)
             return
 
         # only write updates when a best bid / best ask changes
