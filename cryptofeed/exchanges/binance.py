@@ -33,8 +33,9 @@ def _chunk(items: list, n: int):
 class RestWeight:
     HEADROOM = 0.8
 
-    def __init__(self, limit: int):
+    def __init__(self, limit: int, headroom: float = HEADROOM):
         self.limit = limit
+        self.headroom = headroom
         self.window = None
         self.used = 0
         self.blocked_until = 0.0
@@ -52,7 +53,7 @@ class RestWeight:
                 await asyncio.sleep(self.blocked_until - now)
                 continue
             window = self._roll(now)
-            if self.used + weight <= self.limit * self.HEADROOM:
+            if self.used + weight <= self.limit * self.headroom:
                 self.used += weight
                 return
             await asyncio.sleep((window + 1) * 60 - now)
@@ -122,22 +123,32 @@ class BinanceBase(SnapshotSync, Feed):
             info['instrument_type'][s.normalized] = stype
         return ret, info
 
-    def __init__(self, depth_interval='100ms', open_interest_interval=1.0, **kwargs):
+    def __init__(self, depth_interval='100ms', open_interest_interval=1.0, rest_weight_headroom=RestWeight.HEADROOM, **kwargs):
         """
         depth_interval: str or None
             time between l2_book/delta updates {'100ms', '1000ms'} (different from BINANCE_FUTURES & BINANCE_DELIVERY).
             None selects the venue's default speed, i.e. the bare <symbol>@depth stream
         open_interest_interval: float
             time in seconds between open_interest polls
+        rest_weight_headroom: float
+            share of the venue's request weight a minute, in (0, 1], up to which book snapshots are requested. The
+            weight counted is the address's own, as the venue reports it on each answer (x-mbx-used-weight-1m), so it
+            includes what other processes on the address spend. Feeds on one REST host share one pacer, which keeps
+            the lowest headroom any of them asks for.
         """
         if depth_interval is None:
             depth_interval = self.default_depth_interval
         if depth_interval is not None and depth_interval not in self.valid_depth_intervals:
             raise ValueError(f"Depth interval must be one of {self.valid_depth_intervals}")
+        if not 0 < rest_weight_headroom <= 1:
+            raise ValueError(f"rest_weight_headroom must be in (0, 1], not {rest_weight_headroom}")
 
         super().__init__(**kwargs)
         self.depth_interval = depth_interval
         self.open_interest_interval = open_interest_interval
+        self.rest_weight_headroom = rest_weight_headroom
+        if self._snapshot_weight() > self.REQUEST_WEIGHT_LIMIT * rest_weight_headroom:
+            raise ValueError(f"a {self._snapshot_depth()} level snapshot weighs {self._snapshot_weight()}, more than the {self.REQUEST_WEIGHT_LIMIT * rest_weight_headroom:g} a rest_weight_headroom of {rest_weight_headroom} allows a minute")
         self._open_interest_cache = {}
         self._sync_init()
         self._reset()
@@ -378,9 +389,12 @@ class BinanceBase(SnapshotSync, Feed):
         if self.http_conn.offline:
             return None
         host = self.rest_endpoints[0].route('l2book', self.sandbox).split('/')[2]
-        if host not in REST_WEIGHTS:
-            REST_WEIGHTS[host] = RestWeight(self.REQUEST_WEIGHT_LIMIT)
-        return REST_WEIGHTS[host]
+        weights = REST_WEIGHTS.get(host)
+        if weights is None:
+            weights = REST_WEIGHTS[host] = RestWeight(self.REQUEST_WEIGHT_LIMIT, self.rest_weight_headroom)
+        else:
+            weights.headroom = min(weights.headroom, self.rest_weight_headroom)
+        return weights
 
     def _covered(self, last_update_id: int, msg: dict) -> bool:
         return msg['u'] <= last_update_id

@@ -1,6 +1,8 @@
 ## Changelog
 
 ### 3.0.6
+* Feature: Binance feeds take `rest_weight_headroom`, the share of the address's request weight a minute up to which book snapshots are requested (default 0.8, as before); feeds on one host share the lowest
+* Feature: Gate takes `obu_depth` (50 or 400) to keep the L2 book from the `spot.obu` channel, whose first push is the whole book, so no REST snapshot is requested
 * Bugfix: Deribit options with a fractional strike keep it in their symbol instead of being rounded down onto one another
 * Bugfix: Bitget `1M` candles stop at the start of the next calendar month instead of 30 days after they open
 * Bugfix: HTX `1M` and `1Y` candles end at the end of the calendar month or year (Singapore time) instead of 30 or 365 days after they open

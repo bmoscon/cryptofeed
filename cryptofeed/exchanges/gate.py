@@ -32,6 +32,7 @@ class Gate(SnapshotSync, Feed):
     validates_sequence_number = True
     MAX_STALE_SNAPSHOTS = 3
     SNAPSHOT_DEPTH = 100
+    OBU_DEPTHS = (50, 400)
     websocket_endpoints = [WebsocketEndpoint('wss://api.gateio.ws/ws/v4/', options={'compression': None})]
     rest_endpoints = [RestEndpoint('https://api.gateio.ws', routes=Routes('/api/v4/spot/currency_pairs', l2book='/api/v4/spot/order_book?currency_pair={}&limit={}&with_id=true'))]
 
@@ -58,7 +59,17 @@ class Gate(SnapshotSync, Feed):
         return ret, info
 
 
-    def __init__(self, **kwargs):
+    def __init__(self, obu_depth=None, **kwargs):
+        """
+        obu_depth: int or None
+            50 or 400: keep the L2 book from the spot.obu channel at that many levels a side. Its first push on
+            each subscription is the whole book, so no REST snapshot is requested; a gap in its update ids restarts
+            the connection, and the resubscription pushes each book whole again. None (the default) keeps
+            spot.order_book_update, started from a REST snapshot.
+        """
+        if obu_depth is not None and obu_depth not in self.OBU_DEPTHS:
+            raise ValueError(f"obu_depth must be one of {self.OBU_DEPTHS} or None, not {obu_depth}")
+        self.obu_depth = obu_depth
         super().__init__(**kwargs)
         self._sync_init()
 
@@ -132,6 +143,8 @@ class Gate(SnapshotSync, Feed):
         return self.rest_endpoints[0].route('l2book', self.sandbox).format(symbol, self.SNAPSHOT_DEPTH)
 
     def _book_subscription(self, symbol: str) -> list:
+        if self.obu_depth:
+            return [f'ob.{symbol}.{self.obu_depth}']
         return [symbol, '100ms']
 
     def _parse_snapshot(self, symbol: str, data) -> OrderBook:
@@ -162,7 +175,8 @@ class Gate(SnapshotSync, Feed):
     def _start_book(self, std_pair: str, book: OrderBook):
         self._l2_book[std_pair] = book
         self.last_update_id[std_pair] = book.sequence_number
-        self.forced[std_pair] = False
+        # spot.obu's whole-book push is exact at its id, so its next update must follow it with no overlap
+        self.forced[std_pair] = bool(self.obu_depth)
 
     async def _apply_buffered(self, pair: str, msg: dict, timestamp: float, conn):
         await self._process_l2_book(msg, timestamp, conn)
@@ -214,16 +228,19 @@ class Gate(SnapshotSync, Feed):
             }
         }
         """
-        symbol = self.exchange_symbol_to_std_symbol(msg['result']['s'])
-        if symbol not in self._l2_book:
-            self._buffer_update(msg['result']['s'], symbol, msg, conn, timestamp)
+        pair = msg['result']['s'].split('.')[1] if self.obu_depth else msg['result']['s']
+        symbol = self.exchange_symbol_to_std_symbol(pair)
+        if symbol not in self._l2_book and not (self.obu_depth and msg['result'].get('full')):
+            if not self.obu_depth:
+                self._buffer_update(pair, symbol, msg, conn, timestamp)
+            # on spot.obu the book's whole push comes with its (re)subscription
             return
 
         ts = msg['result']['t'] / 1000
         if msg['result'].get('full'):
             book = OrderBook(self.id, symbol, max_depth=self.max_depth)
-            book.book.bids = {Decimal(price): Decimal(amount) for price, amount in msg['result']['b']}
-            book.book.asks = {Decimal(price): Decimal(amount) for price, amount in msg['result']['a']}
+            book.book.bids = {Decimal(price): Decimal(amount) for price, amount in msg['result'].get('b', [])}
+            book.book.asks = {Decimal(price): Decimal(amount) for price, amount in msg['result'].get('a', [])}
             book.sequence_number = msg['result']['u']
             self._start_book(symbol, book)
             await self.book_callback(L2_BOOK, book, timestamp, timestamp=ts, raw=msg, sequence_number=book.sequence_number)
@@ -236,7 +253,8 @@ class Gate(SnapshotSync, Feed):
         delta = {BID: [], ASK: []}
 
         for s, side in (('b', BID), ('a', ASK)):
-            for update in msg['result'][s]:
+            # spot.obu leaves out a side with no change, and pushes some updates with neither
+            for update in msg['result'].get(s, []):
                 price = Decimal(update[0])
                 amount = Decimal(update[1])
 
@@ -332,7 +350,7 @@ class Gate(SnapshotSync, Feed):
                 await self._ticker(msg, timestamp)
             elif channel == 'trades':
                 await self._trades(msg, timestamp)
-            elif channel == 'order_book_update':
+            elif channel in ('order_book_update', 'obu'):
                 await self._process_l2_book(msg, timestamp, conn)
             elif channel == 'candlesticks':
                 await self._candles(msg, timestamp)
@@ -351,7 +369,7 @@ class Gate(SnapshotSync, Feed):
                     await conn.write(json.dumps(
                         {
                             "time": int(time.time()),
-                            "channel": chan,
+                            "channel": 'spot.obu' if nchan == L2_BOOK and self.obu_depth else chan,
                             "event": 'subscribe',
                             "payload": self._book_subscription(symbol) if nchan == L2_BOOK else [self.candle_interval_map[self.candle_interval], symbol],
                         }
