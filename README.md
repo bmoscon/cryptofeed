@@ -14,7 +14,7 @@ Handles multiple cryptocurrency exchange data feeds and returns normalized and s
 * [Bitstamp](https://www.bitstamp.net/)
 * [Bybit](https://www.bybit.com/)
 * [Binance](https://www.binance.com/en)
-* [Binance Delivery](https://binance-docs.github.io/apidocs/delivery/en/)
+* [Binance Delivery](https://github.com/binance/binance-connector-python/blob/master/clients/derivatives_trading_coin_futures/README.md#documentation)
 * [Binance Futures](https://www.binance.com/en/futures)
 * [Binance US](https://www.binance.us/en)
 * [Bitget](https://www.bitget.com/)
