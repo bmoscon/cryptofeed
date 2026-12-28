@@ -10,7 +10,7 @@ from cryptofeed.symbols import Symbol, str_to_symbol
 import logging
 import time
 import zlib
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Dict, Tuple
 
 from cryptofeed import _json as json
@@ -151,30 +151,58 @@ class HTXSwap(Feed):
         endpoints = [ep for ep in self.rest_endpoints
                      if any(str_to_symbol(self.exchange_symbol_to_std_symbol(pair)).quote in ep.instrument_filter[1]
                             for pair in wanted)]
+        failing = {}
+        unusable = set()
 
         while True:
             for ep in endpoints:
-                data = json.loads(await self.http_conn.read(ep.route('funding')), parse_float=Decimal)
+                route = ep.route('funding')
+                data = json.loads(await self.http_conn.read(route), parse_float=Decimal)
                 received = time.time()
 
-                for entry in data['data']:
+                try:
+                    rows = data['data'] if data['status'] == 'ok' else None
+                    ts = self.timestamp_normalize(int(data['ts']))
+                except (KeyError, TypeError, ValueError):
+                    rows = None
+
+                if rows is None:
+                    error = (data.get('status'), data.get('err_code'), data.get('err_msg'))
+                    if failing.get(route) != error:
+                        failing[route] = error
+                        LOG.warning("%s: funding request %s returned no usable data (status %s, error %s: %s) - retrying next cycle", self.id, route, *error)
+                    continue
+
+                failing.pop(route, None)
+                for entry in rows:
                     pair = entry['contract_code']
                     if pair not in wanted:
                         continue
 
-                    update = (entry['funding_rate'], self.timestamp_normalize(int(entry['funding_time'])))
+                    try:
+                        rate = Decimal(entry['funding_rate'])
+                        funding_time = self.timestamp_normalize(int(entry['funding_time']))
+                        settlement = self.timestamp_normalize(int(entry['next_funding_time'])) if entry['next_funding_time'] else funding_time
+                        predicted_rate = Decimal(entry['estimated_rate']) if entry['estimated_rate'] is not None else None
+                    except (TypeError, ValueError, InvalidOperation):
+                        if pair not in unusable:
+                            unusable.add(pair)
+                            LOG.warning("%s: skipping %s funding while its row has null or malformed fields: %s", self.id, pair, entry)
+                        continue
+
+                    unusable.discard(pair)
+                    update = (entry['funding_rate'], funding_time)
                     if self.funding_updates.get(pair) == update:
                         continue
                     self.funding_updates[pair] = update
-                    settlement = (self.timestamp_normalize(int(entry['next_funding_time'])) if entry['next_funding_time'] else self.timestamp_normalize(int(entry['funding_time'])))
                     f = Funding(
                         self.id,
                         self.exchange_symbol_to_std_symbol(pair),
                         None,
-                        Decimal(entry['funding_rate']),
+                        rate,
                         settlement,
-                        self.timestamp_normalize(int(data['ts'])),
-                        predicted_rate=Decimal(entry['estimated_rate']) if entry['estimated_rate'] is not None else None,
+                        ts,
+                        predicted_rate=predicted_rate,
                         raw=entry
                     )
                     await self.callback(FUNDING, f, received)

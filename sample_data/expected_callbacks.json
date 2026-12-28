@@ -59,18 +59,18 @@
   },
   "BYBIT": {
     "candles": 250,
-    "funding": 47229,
-    "index": 47229,
+    "funding": 4739,
+    "index": 8694,
     "l2_book": 81553,
-    "open_interest": 47229,
-    "ticker": 47229,
+    "open_interest": 883,
+    "ticker": 38666,
     "trades": 40632
   },
   "COINBASE": {
-    "candles": 29,
-    "l2_book": 119991,
-    "ticker": 32852,
-    "trades": 31276
+    "candles": 50,
+    "l2_book": 181215,
+    "ticker": 45937,
+    "trades": 35240
   },
   "CRYPTO.COM": {
     "candles": 250,

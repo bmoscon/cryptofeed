@@ -151,46 +151,51 @@ class FeedHandler:
         loop = asyncio.get_running_loop()
         if install_signal_handlers:
             self._install_signal_handlers(loop)
+        shared = []
         try:
             async with asyncio.TaskGroup() as tg:
                 self._tg = tg
-                shared = self._start_shared_writers(tg)
+                self._start_shared_writers(tg, shared)
                 tasks = [tg.create_task(self._run_feed(feed), name=f'feed.{feed.id}') for feed in self.feeds]
                 if shared:
                     # a shared writer outlives any one feed; release it once every feed has finished
                     await asyncio.wait(tasks)
                     deadline = max((feed.shutdown_timeout for feed in self._known_feeds()), default=10.0)
-                    await finish_writers([backend for backend in shared if backend.release_owner()], deadline)
+                    released = [backend for backend in shared if backend.release_owner()]
+                    shared = []
+                    await finish_writers(released, deadline)
         finally:
+            for backend in shared:
+                backend.release_owner()
+
             self._tg = None
             self._main_task = None
+
             if install_signal_handlers:
                 self._remove_signal_handlers(loop)
+
             if self.recorder is not None:
                 from cryptofeed.connection import Connection
                 Connection.raw_data_callback = None
                 await self.recorder.aclose()
+
             LOG.info('FH: leaving run_async()')
 
     def request_stop(self):
         if self._stop_event is not None:
             self._stop_event.set()
 
-    def _start_shared_writers(self, tg: asyncio.TaskGroup) -> list:
-        """
-        Starts the writer of every shared backend
-
-        Shared writers are started here so a feed failure doesnt take it down for
-        the surviving feeds. Writer will stop after all feeds have finished or failed.
-        """
+    def _start_shared_writers(self, tg: asyncio.TaskGroup, started: list):
         users = {}
+
         for feed in self.feeds:
             for _, backend in feed._backend_entries():
                 users.setdefault(id(backend), (backend, []))[1].append(feed)
+
         shared = [backend for backend, feeds in users.values() if len(feeds) > 1]
         for backend in shared:
             backend.start_writer(tg, name=f'fh.backend.{type(backend).__name__}', owner=self, shared=True)
-        return shared
+            started.append(backend)
 
     def _feed_key(self, feed) -> str:
         for known, key in self._feed_keys:

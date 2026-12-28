@@ -9,8 +9,8 @@ from cryptofeed.connection import AsyncConnection, RestEndpoint, Routes, Websock
 from cryptofeed.defines import BID, ASK, BUY, DERIBIT, FUNDING, FUTURES, L2_BOOK, LIQUIDATIONS, OPEN_INTEREST, PERPETUAL, SELL, TICKER, TRADES, FILLED, SPOT
 from cryptofeed.defines import CURRENCY, L1_BOOK
 from cryptofeed.feed import Feed
-from cryptofeed.exceptions import MissingSequenceNumber
-from cryptofeed.symbols import Symbol
+from cryptofeed.exceptions import MissingSequenceNumber, UnsupportedDataFeed
+from cryptofeed.symbols import Symbol, Symbols
 from cryptofeed.types import OrderBook, Trade, Ticker, Funding, OpenInterest, Liquidation, L1Book
 
 
@@ -71,11 +71,31 @@ class Deribit(Feed):
                 ret[s.normalized] = e['instrument_name']
                 info['tick_size'][s.normalized] = e['tick_size']
                 info['instrument_type'][s.normalized] = stype
+                if e.get('is_cbe_routed') or e.get('is_csr'):
+                    info['is_cbe_routed'][s.normalized] = True
+                if not e.get('is_active', True):
+                    info['is_active'][s.normalized] = False
         for currency in currencies:
             s = Symbol(currency, currency, type=CURRENCY)
             ret[s.normalized] = currency
             info['instrument_type'][s.normalized] = CURRENCY
         return ret, info
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._requested = {}
+
+    def _flagged(self, key: str, value: bool, symbols) -> set:
+        flags = Symbols.get(self.id)[1].get(key, {}) if Symbols.populated(self.id) else {}
+        return {symbol for symbol in symbols if flags.get(self.exchange_symbol_mapping.get(symbol)) is value}
+
+    def _subscription_resolved(self):
+        trades = self.websocket_channels[TRADES]
+        symbols = self.subscription.get(trades)
+        others = any(pairs for chan, pairs in self.subscription.items() if chan != trades)
+
+        if symbols and not others and self._flagged('is_cbe_routed', True, symbols) == set(symbols):
+            raise UnsupportedDataFeed(f'{self.id} does not serve trades for spot pairs routed to Coinbase Exchange, which leaves nothing to subscribe: {sorted(map(self.exchange_symbol_to_std_symbol, symbols))}')
 
     def __reset(self):
         self._open_interest_cache = {}
@@ -228,14 +248,27 @@ class Deribit(Feed):
 
     async def subscribe(self, conn: AsyncConnection):
         self.__reset()
+        trades = self.websocket_channels[TRADES]
+        routed = self._flagged('is_cbe_routed', True, self.subscription.get(trades, ()))
+
+        if routed:
+            skipped = {channel: sorted(self.exchange_symbol_to_std_symbol(pair) for pair in routed if self.subscribed(channel, pair)) for channel in (TRADES, LIQUIDATIONS)}
+            LOG.warning("%s: Deribit refuses the trades channel of spot pairs it routes to Coinbase Exchange, and these were routed when the symbols were loaded, so not subscribing %s", conn.uuid, '; '.join(f"{channel} for {', '.join(pairs)}" for channel, pairs in skipped.items() if pairs))
+
+        inactive = self._flagged('is_active', False, {pair for pairs in self.subscription.values() for pair in pairs})
+        if inactive:
+            LOG.warning("%s: Deribit refuses the channels of inactive instruments, and these were inactive when the symbols were loaded: %s", conn.uuid, ', '.join(sorted(map(self.exchange_symbol_to_std_symbol, inactive))))
 
         pub_channels = []
         for chan in self.subscription:
             for pair in self.subscription[chan]:
+                if chan == trades and pair in routed:
+                    continue
                 if self.exchange_channel_to_std(chan) == L1_BOOK:
                     pub_channels.append(f"{chan}.{pair}")
                 else:
                     pub_channels.append(f"{chan}.{pair}.{PUBLIC_INTERVAL}")
+        self._requested[conn.uuid] = pub_channels
         if pub_channels:
             msg = {"jsonrpc": "2.0",
                    "id": "101",
@@ -317,6 +350,14 @@ class Deribit(Feed):
                 elif id == '101':
                     LOG.info("%s: Subscribed to public channels", conn.uuid)
                     LOG.debug("%s: %s", conn.uuid, result)
+                    requested = self._requested.pop(conn.uuid, ())
+                    if isinstance(result, list):
+                        accepted = set(result)
+                        refused = [channel for channel in requested if channel not in accepted]
+
+                        if refused:
+                            LOG.warning("%s: Deribit refused %d of the %d requested channels, which will deliver no data (it refuses expired and inactive instruments, and trades on spot pairs routed to Coinbase Exchange): %s%s", conn.uuid, len(refused), len(requested), ', '.join(refused[:10]), f' and {len(refused) - 10} more' if len(refused) > 10 else '')
+                            LOG.debug("%s: refused channels: %s", conn.uuid, ', '.join(refused))
                 else:
                     LOG.warning("%s: Unknown id in message %s", conn.uuid, msg_dict)
             else:
