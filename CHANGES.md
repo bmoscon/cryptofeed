@@ -6,9 +6,9 @@
 * Bugfix: HTX `1M` and `1Y` candles end at the end of the calendar month or year (Singapore time) instead of 30 or 365 days after they open
 * Bugfix: Crypto.com `1M` candles end at the end of the calendar month instead of 30 days after they open
 * Bugfix: `BookMongo` retries now keep already-encoded book documents intact instead of raising `TypeError` on the boolean `delta` field
+* Bugfix: Kraken and HTX skip a ticker update with an empty bid or ask side instead of reporting a price of 0
 * Bugfix: `OrderBook.from_dict` converts the string price keys written by `to_dict()` back to Decimal, so the restored book is sorted by price, not as text
 * Bugfix: KuCoin Futures / Kraken Futures rename only the `XBT` currency itself to `BTC`, so `AIXBT` contracts are no longer listed as `AIBTC-USDT-PERP` and `AIBTC-USD-PERP`
-* Bugfix: Kraken and HTX skip a ticker update with an empty bid or ask side instead of reporting a price of 0
 
 ### 3.0.5 (2026-11-18)
 * Bugfix: Remove withdrawn venue quotes from NBBO when an order-book side becomes empty
