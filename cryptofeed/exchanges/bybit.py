@@ -8,12 +8,12 @@ from collections import defaultdict
 from cryptofeed.symbols import Symbol, str_to_symbol
 import logging
 from decimal import Decimal
-from typing import Dict, Tuple, Union
+from typing import Dict, List, Tuple, Union
 from datetime import datetime as dt
 
 from cryptofeed import _json as json
 
-from cryptofeed.connection import AsyncConnection, RestEndpoint, Routes, WebsocketEndpoint
+from cryptofeed.connection import AsyncConnection, RestEndpoint, Routes, WebsocketEndpoint, WSAsyncConn
 from cryptofeed.defines import BID, ASK, BUY, BYBIT, CANDLES, FUNDING, L2_BOOK, LIQUIDATIONS, SELL, TRADES, OPEN_INTEREST, INDEX, FUTURES, PERPETUAL, SPOT, TICKER
 from cryptofeed.feed import Feed
 from cryptofeed.types import OrderBook, Trade, Index, OpenInterest, Funding, Candle, Liquidation, Ticker
@@ -63,14 +63,19 @@ class Bybit(Feed):
     valid_candle_intervals = {'1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h', '6h', '1d', '1w', '1M'}
     candle_interval_map = {'1m': '1', '3m': '3', '5m': '5', '15m': '15', '30m': '30', '1h': '60', '2h': '120', '4h': '240', '6h': '360', '1d': 'D', '1w': 'W', '1M': 'M'}
 
-    # Bybit sends delta updates for futures, which might not include some values if they haven't changed.
-    # https://bybit-exchange.github.io/docs/v5/websocket/public/ticker
-    # Initialize the store to keep snapshots and update the data with deltas
-    tickers = {}
+    # a public connection may not have more than 21,000 characters of "args"
+    # (https://bybit-exchange.github.io/docs/v5/ws/connect). connect() splits larger subscriptions
+    max_args_chars = 21000
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self._candle_pending = set()
+        # Bybit sends delta updates for futures, which might not include some values if they haven't changed.
+        # https://bybit-exchange.github.io/docs/v5/websocket/public/ticker
+        # The merged state of each connection's symbols: conn.uuid -> symbol -> fields
+        self.tickers = {}
+        # conn.uuid -> req_id -> args of the subscribe requests not yet answered, so a refusal names its topics
+        self._req_args = {}
 
     @classmethod
     def timestamp_normalize(cls, ts: Union[int, str, dt]) -> float:
@@ -149,10 +154,7 @@ class Bybit(Feed):
                 if std_pair in self._l2_book:
                     del self._l2_book[std_pair]
 
-        for _, pairs in conn.subscription.items():
-            for pair in pairs:
-                symbol = self.exchange_symbol_to_std_symbol(pair)
-                self.tickers.pop(symbol, None)
+        self.tickers.pop(conn.uuid, None)
 
     async def _candle(self, msg: dict, timestamp: float, market: str):
         """
@@ -247,12 +249,15 @@ class Bybit(Feed):
         # 'linear' - futures, perpetual, 'spot' - spot
         market = conn.address.split('/')[-1]
         if "success" in msg:
+            args = self._req_args.get(conn.uuid, {}).pop(msg.get('req_id'), None)
             if msg['success']:
                 if msg['op'] == 'subscribe':
                     # {"success": true, "ret_msg": "","op": "subscribe","conn_id": "cejreassvfrsfvb9v1a0-2m"}
                     LOG.debug("%s: Subscribed to channel.", conn.uuid)
                 else:
                     LOG.warning("%s: Unhandled 'successs' message received", conn.uuid)
+            elif args:
+                LOG.error("%s: Error from exchange %s, topics of the refused request: %s", conn.uuid, msg, ', '.join(args))
             else:
                 LOG.error("%s: Error from exchange %s", conn.uuid, msg)
         elif msg["topic"].startswith('publicTrade'):
@@ -270,26 +275,56 @@ class Bybit(Feed):
         else:
             LOG.warning("%s: Unhandled message type %s", conn.uuid, msg)
 
-    async def subscribe(self, connection: AsyncConnection):
-        self.__reset(connection)
+    def connect(self):
+        ret = []
 
+        for conn, subscribe, handler in super().connect():
+            ret.append((conn, subscribe, handler))
+            if isinstance(conn, WSAsyncConn):
+                conn.subscription, *rest = self._split_args(conn.subscription)
+                ret.extend((WSAsyncConn(conn.address, self.id, subscription=sub, **conn.ws_kwargs), subscribe, handler) for sub in rest)
+
+        return ret
+
+    def _split_args(self, subscription: dict) -> List[dict]:
+        per_pair = {}
+
+        for chan, pairs in subscription.items():
+            for pair in pairs:
+                per_pair.setdefault(pair, {})[chan] = [pair]
+
+        size = {pair: sum(len(arg) + 4 for args in self._subscribe_args(sub) for arg in args) for pair, sub in per_pair.items()}
+        if sum(size.values()) <= self.max_args_chars:
+            return [subscription]
+
+        parts = [set()]
+        used = 0
+
+        for pair, chars in size.items():
+            if parts[-1] and used + chars > self.max_args_chars:
+                parts.append(set())
+                used = 0
+            parts[-1].add(pair)
+            used += chars
+
+        return [{chan: [pair for pair in pairs if pair in part] for chan, pairs in subscription.items() if not part.isdisjoint(pairs)} for part in parts]
+
+    def _subscribe_args(self, subscription: dict) -> List[List[str]]:
         ticker_channels = {self.websocket_channels[c] for c in (TICKER, OPEN_INTEREST, FUNDING, INDEX)}
+        requests = []
         tickers_pairs = set()
-        for chan, pairs in connection.subscription.items():
+        for chan, pairs in subscription.items():
             if chan in ticker_channels:
                 tickers_pairs.update(pairs)
         if tickers_pairs:
             args = [f"orderbook.1.{pair.replace('/', '')}" if '/' in pair else f"tickers.{pair}" for pair in sorted(tickers_pairs)]
             # spot rejects a subscribe request with more than 10 args
-            for start in range(0, len(args), 10):
-                await connection.write(json.dumps({"op": "subscribe", "args": args[start:start + 10]}))
+            requests.extend(args[start:start + 10] for start in range(0, len(args), 10))
 
-        for chan, pairs in connection.subscription.items():
+        for chan, pairs in subscription.items():
             if chan in ticker_channels:
                 continue
             std_chan = self.exchange_channel_to_std(chan)
-            if std_chan == CANDLES:
-                self._candle_pending.update(self.exchange_symbol_to_std_symbol(pair) for pair in pairs)
             for pair in pairs:
                 sym = str_to_symbol(self.exchange_symbol_to_std_symbol(pair))
                 if sym.type == SPOT:
@@ -302,7 +337,19 @@ class Bybit(Feed):
                 else:
                     topic = f"{chan}.{pair}"
 
-                await connection.write(json.dumps({"op": "subscribe", "args": [topic]}))
+                requests.append([topic])
+
+        return requests
+
+    async def subscribe(self, connection: AsyncConnection):
+        self.__reset(connection)
+        candles = self.websocket_channels[CANDLES]
+        self._candle_pending.update(self.exchange_symbol_to_std_symbol(pair) for pair in connection.subscription.get(candles, []))
+        sent = self._req_args[connection.uuid] = {}
+
+        for req_id, args in enumerate(self._subscribe_args(connection.subscription), 1):
+            sent[str(req_id)] = args
+            await connection.write(json.dumps({"req_id": str(req_id), "op": "subscribe", "args": args}))
 
     async def _trade(self, msg: dict, timestamp: float, market: str):
         """
@@ -468,14 +515,18 @@ class Bybit(Feed):
         update = msg['data']
         symbol = self._std_symbol(update['symbol'], market)
         pair = self.std_symbol_to_exchange_symbol(symbol)
+        snapshot = update_type == 'snapshot'
+        changed = update.keys()
 
-        if update_type == 'snapshot' or symbol not in self.tickers:
-            self.tickers[symbol] = dict(update)
+        tickers = self.tickers.setdefault(conn.uuid, {})
+        if snapshot or symbol not in tickers:
+            tickers[symbol] = dict(update)
         else:
-            self.tickers[symbol].update(update)
-        update = self.tickers[symbol]
+            tickers[symbol].update(update)
 
-        if self.websocket_channels[TICKER] in conn.subscription and pair in conn.subscription[self.websocket_channels[TICKER]] and update.get('bid1Price') and update.get('ask1Price'):
+        update = dict(tickers[symbol])
+
+        if self.websocket_channels[TICKER] in conn.subscription and pair in conn.subscription[self.websocket_channels[TICKER]] and (snapshot or not changed.isdisjoint(('bid1Price', 'bid1Size', 'ask1Price', 'ask1Size'))) and update.get('bid1Price') and update.get('ask1Price'):
             t = Ticker(
                 self.id,
                 symbol,
@@ -486,7 +537,7 @@ class Bybit(Feed):
             )
             await self.callback(TICKER, t, timestamp)
 
-        if (self.websocket_channels[FUNDING] in conn.subscription and pair in conn.subscription[self.websocket_channels[FUNDING]] and 'markPrice' in update and update.get('fundingRate')):
+        if (self.websocket_channels[FUNDING] in conn.subscription and pair in conn.subscription[self.websocket_channels[FUNDING]] and (snapshot or not changed.isdisjoint(('markPrice', 'fundingRate', 'nextFundingTime'))) and 'markPrice' in update and update.get('fundingRate')):
             f = Funding(
                 self.id,
                 symbol,
@@ -499,7 +550,7 @@ class Bybit(Feed):
             )
             await self.callback(FUNDING, f, timestamp)
 
-        if self.websocket_channels[OPEN_INTEREST] in conn.subscription and pair in conn.subscription[self.websocket_channels[OPEN_INTEREST]] and 'openInterest' in update:
+        if self.websocket_channels[OPEN_INTEREST] in conn.subscription and pair in conn.subscription[self.websocket_channels[OPEN_INTEREST]] and (snapshot or not changed.isdisjoint(('openInterest', 'singleOpenInterest'))) and 'openInterest' in update:
             o = OpenInterest(
                 self.id,
                 symbol,
@@ -510,7 +561,7 @@ class Bybit(Feed):
 
             await self.callback(OPEN_INTEREST, o, timestamp)
 
-        if self.websocket_channels[INDEX] in conn.subscription and pair in conn.subscription[self.websocket_channels[INDEX]] and 'indexPrice' in update:
+        if self.websocket_channels[INDEX] in conn.subscription and pair in conn.subscription[self.websocket_channels[INDEX]] and (snapshot or 'indexPrice' in changed) and 'indexPrice' in update:
             i = Index(
                 self.id,
                 symbol,

@@ -10,6 +10,7 @@ from collections import defaultdict
 from decimal import Decimal
 import time
 from typing import Dict, Optional, Union, Tuple
+from urllib.parse import quote
 
 from cryptofeed import _json as json
 
@@ -23,11 +24,6 @@ from cryptofeed.util.snapshots import SnapshotSync
 
 
 LOG = logging.getLogger(__name__)
-
-
-def _chunk(items: list, n: int):
-    for i in range(0, len(items), n):
-        yield items[i:i + n]
 
 
 class RestWeight:
@@ -88,6 +84,7 @@ class BinanceBase(SnapshotSync, Feed):
     }
     request_limit = 20
     per_connection_limit = 1024
+    max_url_length = 16000
 
     @classmethod
     def timestamp_normalize(cls, ts: float) -> float:
@@ -173,23 +170,27 @@ class BinanceBase(SnapshotSync, Feed):
             await self.callback(OPEN_INTEREST, o, timestamp)
             self._open_interest_cache[pair] = oi
 
-    def _address(self) -> Union[str, Dict]:
-        """
-        Binance has a 200 pair/stream limit per connection, so we need to break the address
-        down into multiple connections if necessary. Because the key is currently not used
-        for the address dict, we can just set it to the last used stream, since this will be
-        unique.
+    def _address(self) -> Union[str, list]:
+        urls = self._stream_urls(self.address + '/stream?streams=', self._stream_names())
+        return urls[0] if len(urls) == 1 else urls
 
-        The generic connect method supplied by Feed will take care of creating the
-        correct connection objects from the addresses.
-        """
-        address = self.address + '/stream?streams='
-        subs = self._stream_names()
+    def _stream_urls(self, base: str, names: list) -> list:
+        urls = []
+        chunk = []
+        length = len(base)
+        for name in names:
+            size = len(quote(name, safe='@'))
+            if chunk and (len(chunk) == self.per_connection_limit or length + 1 + size > self.max_url_length):
+                urls.append(base + '/'.join(chunk))
+                chunk, length = [], len(base)
 
-        if 0 < len(subs) < self.per_connection_limit:
-            return address + '/'.join(subs)
-        else:
-            return [address + '/'.join(chunk) for chunk in _chunk(subs, self.per_connection_limit)]
+            length += size + (1 if chunk else 0)
+            chunk.append(name)
+
+        if chunk:
+            urls.append(base + '/'.join(chunk))
+
+        return urls
 
     def _stream_names(self) -> list:
         subs = []
@@ -218,6 +219,7 @@ class BinanceBase(SnapshotSync, Feed):
         if conn is None:
             self._l2_book = {}
             self.last_update_id = {}
+            self._snapshot_edges = {}
             self._cancel_syncs()
             return
 
@@ -247,6 +249,7 @@ class BinanceBase(SnapshotSync, Feed):
     def _drop_book(self, std_pair: str):
         self._l2_book.pop(std_pair, None)
         self.last_update_id.pop(std_pair, None)
+        self._snapshot_edges.pop(std_pair, None)
 
     async def _trade(self, msg: dict, timestamp: float):
         """
@@ -352,11 +355,17 @@ class BinanceBase(SnapshotSync, Feed):
         deepest = max(self.valid_depths)
         if not self.max_depth:
             return min(self.DEFAULT_SNAPSHOT_DEPTH, deepest)
+
+        if 2 * self.max_depth <= min(self.DEFAULT_SNAPSHOT_DEPTH, deepest):
+            return next(limit for limit, _ in self.SNAPSHOT_WEIGHTS if limit >= max(2 * self.max_depth, 100))
+
         if self.max_depth >= deepest:
             return deepest
+
         for depth in self.valid_depths:
             if depth >= self.max_depth:
                 return depth
+
         return deepest
 
     def _snapshot_url(self, symbol: str) -> str:
@@ -391,6 +400,24 @@ class BinanceBase(SnapshotSync, Feed):
     def _start_book(self, std_pair: str, book: OrderBook):
         self.last_update_id[std_pair] = book.sequence_number
         self._l2_book[std_pair] = book
+        depth = self._snapshot_depth()
+
+        if self.max_depth and depth >= 2 * self.max_depth and book.raw:
+            edges = tuple(Decimal(book.raw[side][-1][0]) if len(book.raw[side]) >= depth else None for side in ('bids', 'asks'))
+            if edges != (None, None):
+                self._snapshot_edges[std_pair] = edges
+
+    def _within_snapshot(self, book: OrderBook, edges: tuple) -> bool:
+        for side, edge in zip((BID, ASK), edges):
+            if edge is None:
+                continue
+            levels = book.book[side]
+            if len(levels) < self.max_depth:
+                return False
+            price = levels.index(self.max_depth - 1)[0]
+            if (side == BID and price < edge) or (side == ASK and price > edge):
+                return False
+        return True
 
     async def _apply_buffered(self, pair: str, msg: dict, timestamp: float, conn: AsyncConnection):
         await self._book(msg, pair, timestamp, conn)
@@ -441,6 +468,14 @@ class BinanceBase(SnapshotSync, Feed):
                         del self._l2_book[pair].book[side][price]
                 else:
                     self._l2_book[pair].book[side][price] = amount
+
+        edges = self._snapshot_edges.get(pair)
+        if edges and not self._within_snapshot(self._l2_book[pair], edges):
+            self.book_sync_stats['depth_resets'] += 1
+            self._drop_book(pair)
+            LOG.debug("%s: %s top %d levels reach past the snapshot, fetching a new one", self.id, pair, self.max_depth)
+            self._buffer_update(exchange_pair, pair, msg, conn, timestamp)
+            return
 
         await self.book_callback(L2_BOOK, self._l2_book[pair], timestamp, timestamp=self.timestamp_normalize(msg['E']), raw=msg, delta=delta, sequence_number=self.last_update_id[pair])
 

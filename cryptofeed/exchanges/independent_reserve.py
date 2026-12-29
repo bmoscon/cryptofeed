@@ -269,7 +269,7 @@ class IndependentReserve(Feed):
 
             wait = self.SNAPSHOT_STALENESS_WAIT
             if attempts % self.SNAPSHOT_STALENESS_ATTEMPTS == 0:
-                wait = min(self.SNAPSHOT_BACKOFF * 2 ** (attempts // self.SNAPSHOT_STALENESS_ATTEMPTS - 1), self.SNAPSHOT_BACKOFF_MAX)
+                wait = min(self.SNAPSHOT_BACKOFF * 2 ** min(attempts // self.SNAPSHOT_STALENESS_ATTEMPTS - 1, 64), self.SNAPSHOT_BACKOFF_MAX)
                 LOG.error('%s: %s could not obtain usable snapshot in %d attempts - book is unsynced, retrying in %.0fs',
                           self.id, instrument, self.SNAPSHOT_STALENESS_ATTEMPTS, wait)
 

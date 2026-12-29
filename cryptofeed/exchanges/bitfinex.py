@@ -111,6 +111,10 @@ class Bitfinex(Feed):
         super().__init__(symbols=symbols, channels=channels, subscription=subscription, **kwargs)
         if self.checksum_validation and 0 < self.max_depth < 25:
             raise ValueError(f'{self.id} checksums cover the top 25 levels of each side, so max_depth must be 0 or at least 25 when checksum_validation is on (got {self.max_depth}); pass checksum_validation=False for a shallower book')
+
+        if self.checksum_validation and number_of_price_points < 25:
+            raise ValueError(f'{self.id} checksums cover the top 25 levels of each side, so number_of_price_points must be at least 25 when checksum_validation is on (got {number_of_price_points}); pass checksum_validation=False for a shallower book')
+
         self.number_of_price_points = number_of_price_points
         self.book_frequency = book_frequency
         self.handlers = {}  # maps a channel id to a function
@@ -240,7 +244,7 @@ class Bitfinex(Feed):
             return
 
         delta = None
-        if isinstance(msg[1][0], list):
+        if not msg[1] or isinstance(msg[1][0], list):
             # snapshot so clear book
             self._l2_book[pair] = OrderBook(self.id, pair, max_depth=self.max_depth, checksum_format=self.id)
             for update in msg[1]:
@@ -304,7 +308,7 @@ class Bitfinex(Feed):
 
         delta = None
 
-        if isinstance(msg[1][0], list):
+        if not msg[1] or isinstance(msg[1][0], list):
             # snapshot so clear orders
             self.order_map[pair][BID] = {}
             self.order_map[pair][ASK] = {}

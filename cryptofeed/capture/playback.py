@@ -16,7 +16,7 @@ from typing import Dict, List, Optional, Union
 
 from cryptofeed import _json as json
 from cryptofeed.capture.pcap import Capture, ns_to_ts, read_capture
-from cryptofeed.capture.recorder import request_url, metadata_path
+from cryptofeed.capture.recorder import LAYOUT_ATTRIBUTES, request_url, metadata_path
 from cryptofeed.connection import AsyncConnection, HTTPAsyncConn, HTTPPoll, WSAsyncConn
 from cryptofeed.exceptions import ConnectionClosed
 from cryptofeed.symbols import Symbols
@@ -441,6 +441,8 @@ class Replayer:
         self.exchange = exchange
         self.coordinator = PlaybackCoordinator(pacing=pacing, speed=speed, strict_order=strict_order, stall_timeout=stall_timeout)
         self.http_conn = None
+        self._built = None
+        self._rebuilt = False
 
         ws_groups = defaultdict(list)
         for session in self.capture.ws:
@@ -530,7 +532,11 @@ class Replayer:
                     return PlaybackWSConnection(conn.address, conn.id, conn.subscription, sessions_inbound, self.coordinator, token)
 
             recorded = [(g[0].address, g[0].subscription) for g in self._ws_groups]
-            raise ValueError(f'playback: no recorded stream matches {conn.id} at {conn.address} with subscription {conn.subscription!r}. Recorded streams: {recorded!r}.')
+            hint = ('playback rebuilt the feed from the capture metadata and it does not open the recorded streams - construct the feed as it was recorded and pass it with feed=' if self._rebuilt else 'construct the feed with the options it was recorded with and pass it with feed=')
+            if self.capture.truncated:
+                hint += f'. The capture ends early, its recorder was not closed ({", ".join(self.capture.truncated)}), so the stream may not have been recorded'
+
+            raise ValueError(f'playback: no recorded stream matches {conn.id} at {conn.address} with subscription {conn.subscription!r}. Recorded streams: {recorded!r}. {hint}')
         return conn
 
 
@@ -552,6 +558,7 @@ class Replayer:
         self.http_conn = PlaybackHTTPConn(feed.id, self._http_pool, self.coordinator)
         feed.http_conn = self.http_conn
         feed._wrap_connection = self.wrap_connection
+        self._rebuilt = feed is self._built
         self._prepare_symbols(feed)
 
     def _metadata_feed_entry(self, exchange: str):
@@ -587,13 +594,20 @@ class Replayer:
         if entry is None:
             raise ValueError(f'no metadata metadata for {self.exchange} - pass a constructed feed to playback() instead')
         from cryptofeed.exchanges import EXCHANGE_MAP
-        kwargs = {key: value for key, value in (entry.get('kwargs') or {}).items() if value is not None}
+
+        kwargs = dict(entry.get('kwargs') or {})
         if entry.get('subscription'):
             kwargs['subscription'] = entry['subscription']
         else:
             kwargs['symbols'] = entry.get('symbols')
             kwargs['channels'] = entry.get('channels')
-        return EXCHANGE_MAP[self.exchange](config=config, callbacks=callbacks, **kwargs)
+        self._built = EXCHANGE_MAP[self.exchange](config=config, callbacks=callbacks, **kwargs)
+
+        for name, value in (entry.get('layout') or {}).items():
+            if name in LAYOUT_ATTRIBUTES:
+                setattr(self._built, name, value)
+
+        return self._built
 
 
 async def playback_async(capture: Union[str, List[str], Capture], exchange: str = None, feed=None, callbacks: dict = None,
