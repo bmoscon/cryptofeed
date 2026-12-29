@@ -57,7 +57,7 @@ class Gemini(Feed):
                 continue
             s = Symbol(symbol['base_currency'], symbol['quote_currency'], type=PERPETUAL if symbol['product_type'] == 'swap' else SPOT)
             ret[s.normalized] = symbol['symbol']
-            info['tick_size'][s.normalized] = symbol['tick_size']
+            info['tick_size'][s.normalized] = symbol['quote_increment']
             info['instrument_type'][s.normalized] = s.type
         return ret, info
 

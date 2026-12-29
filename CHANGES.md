@@ -1,6 +1,7 @@
 ## Changelog
 
 ### 3.0.6
+* Bugfix: Gemini `tick_size` in the symbol info is the price increment (`quote_increment`) instead of the order quantity step
 * Bugfix: HTX Swap trade amounts are the contracts traded instead of twice that; HTX reports `amount` as the sum of both sides of the trade
 * Bugfix: Publish restored NBBO quotes after a symbol loses its last bid or ask, even when the prices and sizes are unchanged
 * Bugfix: Deribit options with a fractional strike keep it in their symbol instead of being rounded down onto one another
