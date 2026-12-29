@@ -6,16 +6,16 @@ associated with this software.
 '''
 import logging
 from decimal import Decimal
-from typing import Dict, Tuple
-from collections import defaultdict
+from typing import Dict, Tuple, Union
+from collections import OrderedDict, defaultdict
 
 from cryptofeed import _json as json
 
-from cryptofeed.connection import AsyncConnection, RestEndpoint, Routes, WebsocketEndpoint
-from cryptofeed.exceptions import MissingSequenceNumber
+from cryptofeed.connection import AsyncConnection, RestEndpoint, Routes, WebsocketEndpoint, WSAsyncConn
+from cryptofeed.exceptions import MissingSequenceNumber, UnsupportedSymbol
 from cryptofeed.defines import BID, ASK, BUY, CANDLES, COINBASE, L2_BOOK, SELL, TICKER, TRADES
 from cryptofeed.feed import Feed
-from cryptofeed.symbols import Symbol
+from cryptofeed.symbols import Symbol, Symbols
 from cryptofeed.types import Candle, OrderBook, Ticker, Trade
 
 LOG = logging.getLogger(__name__)
@@ -35,6 +35,8 @@ class Coinbase(Feed):
     request_limit = 10
     valid_candle_intervals = {'5m'}
     candle_interval_map = {'5m': 300}
+    l2_products_per_connection = 30
+    trade_id_window = 1000
 
     @classmethod
     def _parse_symbol_data(cls, data: list) -> Tuple[Dict, Dict]:
@@ -45,10 +47,27 @@ class Coinbase(Feed):
             if entry['status'] != 'online':
                 continue
             sym = Symbol(entry['base_currency_id'], entry['quote_currency_id'])
+            if entry.get('alias'):
+                info['alias'][sym.normalized] = entry['alias']
+                continue
+
             info['tick_size'][sym.normalized] = entry['quote_increment']
             info['instrument_type'][sym.normalized] = sym.type
             ret[sym.normalized] = entry['product_id']
         return ret, info
+
+    def std_symbol_to_exchange_symbol(self, symbol: Union[str, Symbol]) -> str:
+        try:
+            return super().std_symbol_to_exchange_symbol(symbol)
+        except UnsupportedSymbol as e:
+            if isinstance(symbol, Symbol):
+                symbol = symbol.normalized
+
+            book = Symbols.get(self.id)[1].get('alias', {}).get(symbol) if Symbols.populated(self.id) else None
+            if book is None:
+                raise
+
+            raise UnsupportedSymbol(f'{e}: Coinbase serves it from the {book} book and delivers its data as {book} - subscribe to {book} instead') from None
 
     def __init__(self, callbacks=None, candle_grace: float = 60.0, **kwargs):
         """
@@ -57,15 +76,37 @@ class Coinbase(Feed):
         """
         super().__init__(callbacks=callbacks, **kwargs)
         self.candle_grace = candle_grace
-        # channels whose snapshot named no product (a product that has not traded): its products are seeded at the
-        # next subscribe, once every product's own first snapshot has arrived
-        self._empty_snapshots = set()
-        self.__reset()
-
-    def __reset(self):
-        self._l2_book = {}
         self._sequence_num = {}
         self._candles = {}
+        self._acks_pending = {}
+        self._empty_snapshots = {}
+        self._trade_ids = defaultdict(OrderedDict)
+
+    def _check_subscriptions(self, acked: dict, conn: AsyncConnection):
+        uuid = getattr(conn, 'uuid', None)
+        pending = self._acks_pending.get(uuid)
+
+        if not pending:
+            return
+
+        if pending > 1:
+            self._acks_pending[uuid] = pending - 1
+            return
+
+        del self._acks_pending[uuid]
+
+        aliases = Symbols.get(self.id)[1].get('alias', {}) if Symbols.populated(self.id) else {}
+        missing = defaultdict(list)
+
+        for channel, products in conn.subscription.items():
+            served = set(acked.get(channel, ()))
+            left = tuple(f'{product} (served as {aliases[product]})' if product in aliases else product
+                         for product in products if product not in served)
+            if left:
+                missing[left].append(channel)
+
+        if missing:
+            LOG.warning('%s: %s: the venue did not acknowledge %s - it sends no data under these product ids', self.id, uuid, '; '.join(f"{', '.join(products)} on {', '.join(channels)}" for products, channels in missing.items()))
 
     def _check_sequence_num(self, msg: dict, conn: AsyncConnection) -> bool:
         sequence = msg.get('sequence_num')
@@ -91,7 +132,14 @@ class Coinbase(Feed):
         book.raw = pricebook
         return book
 
-    async def _trade_update(self, event: dict, timestamp: float):
+    def _note_trade_ids(self, trades: list):
+        for t in trades:
+            ids = self._trade_ids[t.symbol]
+            ids[t.id] = None
+            if len(ids) > self.trade_id_window:
+                ids.popitem(last=False)
+
+    async def _trade_update(self, event: dict, timestamp: float, uuid: str):
         '''
         {
             'trade_id': '43736593',
@@ -123,12 +171,18 @@ class Coinbase(Feed):
                 raw=msg
             ))
 
+        trades = list({(t.symbol, t.id): t for t in trades if t.id not in self._trade_ids[t.symbol]}.values())
         if event['type'] == 'snapshot':
             if not event['trades']:
-                self._empty_snapshots.add(TRADES)
-            trades = self.trade_watermark.batch(trades)
+                self._empty_snapshots.setdefault(uuid, set()).add(TRADES)
+            first = {t.symbol for t in trades if self.trade_watermark.get(t.symbol) is None}
+            fresh = self.trade_watermark.batch(trades)
+            history = sorted((t for t in trades if t.symbol in first), key=lambda t: (t.timestamp, len(t.id), t.id))
+            self._note_trade_ids(history + [t for t in fresh if t.symbol not in first])
+            trades = fresh
         else:
             trades = self.trade_watermark.live(trades, sort=True)
+            self._note_trade_ids(trades)
 
         for t in trades:
             await self.callback(TRADES, t, timestamp)
@@ -184,38 +238,40 @@ class Coinbase(Feed):
             raw=msg
         )
 
-    async def _candle_update(self, event: dict, timestamp: float, ts: str):
+    async def _candle_update(self, event: dict, timestamp: float, ts: str, uuid: str):
         ts = self.timestamp_normalize(ts)
         closes = self.candle_interval_map[self.candle_interval] + self.candle_grace
         rows = [(self.exchange_symbol_to_std_symbol(msg['product_id']), float(msg['start']), msg) for msg in event['candles']]
 
         if event.get('type') == 'snapshot' and not rows:
-            self._empty_snapshots.add(CANDLES)
+            self._empty_snapshots.setdefault(uuid, set()).add(CANDLES)
         elif event.get('type') == 'snapshot':
             closed = [self._candle(symbol, start, msg, ts, True) for symbol, start, msg in rows if start + closes <= ts]
             for c in self.candle_watermark.batch(closed, symbol=rows[0][0], interval=self.candle_interval):
                 await self.callback(CANDLES, c, timestamp)
             rows = [row for row in rows if row[1] + closes > ts]
 
+        held = self._candles.setdefault(uuid, {})
         for symbol, start, msg in rows:
             mark = self.candle_watermark.get(symbol, self.candle_interval)
             if mark is None or start > mark:
-                self._candles[symbol, start] = (msg, ts)
-        await self._close_candles(ts, timestamp)
+                held[symbol, start] = (msg, ts)
+        await self._close_candles(uuid, ts, timestamp)
 
         if not self.candle_closed_only:
-            candles = [self._candle(symbol, start, msg, ts, False) for symbol, start, msg in rows if (symbol, start) in self._candles]
+            candles = [self._candle(symbol, start, msg, ts, False) for symbol, start, msg in rows if (symbol, start) in held]
             for c in self.candle_watermark.live(candles):
                 await self.callback(CANDLES, c, timestamp)
 
-    async def _close_candles(self, ts: float, timestamp: float):
+    async def _close_candles(self, uuid: str, ts: float, timestamp: float):
         closes = self.candle_interval_map[self.candle_interval] + self.candle_grace
-        ended = [key for key in self._candles if key[1] + closes <= ts]
+        held = self._candles.get(uuid, {})
+        ended = [key for key in held if key[1] + closes <= ts]
 
         if not ended:
             return
 
-        candles = [self._candle(symbol, start, *self._candles.pop((symbol, start)), True) for symbol, start in ended]
+        candles = [self._candle(symbol, start, *held.pop((symbol, start)), True) for symbol, start in ended]
         for c in self.candle_watermark.live(candles):
             await self.callback(CANDLES, c, timestamp)
 
@@ -260,11 +316,15 @@ class Coinbase(Feed):
         msg = json.loads(msg, parse_float=Decimal)
         if not self._check_sequence_num(msg, conn):
             return
+        uuid = getattr(conn, 'uuid', None)
+        if msg.get('type') == 'error':
+            LOG.error('%s: %s: the venue refused a request: %s', self.id, uuid, msg.get('message'))
+            return
         if 'channel' in msg and 'events' in msg:
             for event in msg['events']:
                 if msg['channel'] == 'market_trades':
                     if event.get('type') in ('update', 'snapshot'):
-                        await self._trade_update(event, timestamp)
+                        await self._trade_update(event, timestamp, uuid)
                     else:
                         LOG.warning('%s: unexpected market_trades event type %r', self.id, event.get('type'))
                 elif msg['channel'] == 'l2_data':
@@ -276,26 +336,42 @@ class Coinbase(Feed):
                     for ticker in event['tickers']:
                         await self._ticker_update(ticker, timestamp, msg['timestamp'])
                 elif msg['channel'] == 'candles':
-                    await self._candle_update(event, timestamp, msg['timestamp'])
+                    await self._candle_update(event, timestamp, msg['timestamp'], uuid)
                 elif msg['channel'] == 'heartbeats':
-                    # a heartbeat every second closes the held candles whose grace ran out
-                    if self._candles:
-                        await self._close_candles(self.timestamp_normalize(msg['timestamp']), timestamp)
+                    if self._candles.get(uuid):
+                        await self._close_candles(uuid, self.timestamp_normalize(msg['timestamp']), timestamp)
                 elif msg['channel'] == 'subscriptions':
-                    pass
+                    self._check_subscriptions(event.get('subscriptions') or {}, conn)
                 else:
                     LOG.warning("%s: Invalid message type %s", self.id, msg)
 
+    def connect(self):
+        ret = []
+        level2, size = self.websocket_channels[L2_BOOK], self.l2_products_per_connection
+        for conn, subscribe, handler in super().connect():
+            ret.append((conn, subscribe, handler))
+            products = conn.subscription.get(level2, [])
+            if len(products) > size:
+                conn.subscription = {chan: products[:size] if chan == level2 else pairs for chan, pairs in conn.subscription.items()}
+                ret.extend((WSAsyncConn(conn.address, self.id, subscription={level2: products[start:start + size]}, **conn.ws_kwargs), subscribe, handler)
+                           for start in range(size, len(products), size))
+        return ret
+
     async def subscribe(self, conn: AsyncConnection):
-        self.__reset()
-        for channel in self._empty_snapshots:
-            for product in self.subscription.get(self.websocket_channels[channel], ()):
+        uuid = getattr(conn, 'uuid', None)
+
+        for product in conn.subscription.get(self.websocket_channels[L2_BOOK], ()):
+            self._l2_book.pop(self.exchange_symbol_to_std_symbol(product), None)
+
+        self._sequence_num.pop(uuid, None)
+        self._candles.pop(uuid, None)
+        for channel in self._empty_snapshots.pop(uuid, ()):
+            for product in conn.subscription.get(self.websocket_channels[channel], ()):
                 symbol = self.exchange_symbol_to_std_symbol(product)
                 if channel == TRADES:
                     self.trade_watermark.batch([], symbol=symbol)
                 else:
                     self.candle_watermark.batch([], symbol=symbol, interval=self.candle_interval)
-        self._empty_snapshots.clear()
         all_pairs = list()
 
         async def _subscribe(chan: str, product_ids: list):
@@ -305,9 +381,10 @@ class Coinbase(Feed):
                       }
             await conn.write(json.dumps(params))
 
-        for channel in self.subscription:
-            all_pairs += self.subscription[channel]
-            await _subscribe(channel, self.subscription[channel])
-        all_pairs = list(dict.fromkeys(all_pairs))
+        self._acks_pending[uuid] = sum(1 for products in conn.subscription.values() if products) + 1
+        for channel in conn.subscription:
+            all_pairs += conn.subscription[channel]
+            await _subscribe(channel, conn.subscription[channel])
 
+        all_pairs = list(dict.fromkeys(all_pairs))
         await _subscribe('heartbeats', all_pairs)

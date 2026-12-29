@@ -142,6 +142,7 @@ class Feed(Exchange):
         self._poller_tasks = []
         self._backend_error = None
         self._stop_requested = None
+        self._backend_holds = []
 
         if self.valid_candle_intervals != NotImplemented:
             if candle_interval is None:
@@ -302,28 +303,34 @@ class Feed(Exchange):
         self._poller_tasks = []
         self._backend_error = None
         self._stop_requested = asyncio.Event()
+        self._backend_holds = []
 
         async with asyncio.TaskGroup() as tg:
             writers = _BackendWriters(self, tg)
-            for callbacks in self.callbacks.values():
-                for cb in callbacks:
-                    if hasattr(cb, 'start_writer'):
-                        cb.start_writer(writers, name=f'feed.{self.id}.backend.{self.backend_name(cb)}', owner=self)
-
             error = None
-            try:
-                async with asyncio.TaskGroup() as conn_tg:
-                    self._conn_tg = conn_tg
-                    for handler in self.connection_handlers:
-                        conn_tg.create_task(handler.run(), name=f'feed.{self.id}.conn.{handler.conn.id}')
-                    conn_tg.create_task(self._stop_on_event(stop_event), name=f'feed.{self.id}.stop-watch')
-            except Exception as e:
-                error = e
-            finally:
-                self._conn_tg = None
 
-            released = await self.shutdown()
-            await finish_writers(released, self.shutdown_timeout)
+            try:
+                for callbacks in self.callbacks.values():
+                    for cb in callbacks:
+                        if hasattr(cb, 'start_writer'):
+                            cb.start_writer(writers, name=f'feed.{self.id}.backend.{self.backend_name(cb)}', owner=self)
+                            self._backend_holds.append(cb)
+
+                try:
+                    async with asyncio.TaskGroup() as conn_tg:
+                        self._conn_tg = conn_tg
+                        for handler in self.connection_handlers:
+                            conn_tg.create_task(handler.run(), name=f'feed.{self.id}.conn.{handler.conn.id}')
+                        conn_tg.create_task(self._stop_on_event(stop_event), name=f'feed.{self.id}.stop-watch')
+                except Exception as e:
+                    error = e
+                finally:
+                    self._conn_tg = None
+
+                released = await self.shutdown()
+                await finish_writers(released, self.shutdown_timeout)
+            finally:
+                self._release_backends()
 
             if error is None:
                 error = self._backend_error
@@ -362,8 +369,8 @@ class Feed(Exchange):
 
         for task in self._poller_tasks:
             task.cancel()
-        for handler in self.connection_handlers:
-            await handler.request_stop()
+
+        await asyncio.gather(*(handler.request_stop() for handler in self.connection_handlers))
 
     async def _supervise_poller(self, coro, name: str):
         policy = RetryPolicy(max_attempts=max(2, self.retries) if self.retries != -1 else 2 ** 31)
@@ -558,15 +565,17 @@ class Feed(Exchange):
             except Exception as e:
                 LOG.warning('%s: closing %s failed: %r', self.id, type(conn).__name__, e)
 
-        released = []
-        for callbacks in self.callbacks.values():
-            for callback in callbacks:
-                if hasattr(callback, 'release_owner') and callback.release_owner():
-                    LOG.info('%s: stopping backend %s', self.id, self.backend_name(callback))
-                    released.append(callback)
+        released = self._release_backends()
+
+        for callback in released:
+            LOG.info('%s: stopping backend %s', self.id, self.backend_name(callback))
 
         LOG.info('%s: feed shutdown completed', self.id)
         return released
+
+    def _release_backends(self) -> list:
+        held, self._backend_holds = self._backend_holds, []
+        return [callback for callback in held if hasattr(callback, 'release_owner') and callback.release_owner()]
 
     def backend_name(self, callback):
         return '+'.join(type(node).__name__ for node in reversed(wrapper_chain(callback)))

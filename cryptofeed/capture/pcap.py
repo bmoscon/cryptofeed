@@ -20,6 +20,8 @@ pcap reader and raises on anything it did not write.
 '''
 import base64
 import hashlib
+import logging
+import os
 import struct
 from bisect import bisect_right
 from dataclasses import dataclass, field
@@ -27,8 +29,10 @@ from typing import Dict, List, Optional, Tuple, Union
 from urllib.parse import urlsplit
 
 from cryptofeed import _json as json
-from cryptofeed.capture._zstd import ZSTD_MAGIC, open_read as zstd_open_read, open_write as zstd_open_write
+from cryptofeed.capture._zstd import ZSTD_MAGIC, decompressor as zstd_decompressor, open_write as zstd_open_write
 
+
+LOG = logging.getLogger('cryptofeed.capture')
 
 PCAP_MAGIC_NS = 0xa1b23c4d
 LINKTYPE_ETHERNET = 1
@@ -140,6 +144,7 @@ class PcapFile:
         self._buf += struct.pack('<IIII', sec, nsec, len(frame), len(frame))
         self._buf += frame
 
+    def maybe_flush(self):
         if len(self._buf) >= self.FLUSH_BYTES:
             self.flush()
 
@@ -202,6 +207,7 @@ class TcpStream:
         self._packet(ts_ns, False, FIN | ACK, b'', self.server_seq, self.client_seq)
         self.server_seq += 1
         self._packet(ts_ns, True, ACK, b'', self.client_seq, self.server_seq)
+        self.pcap.maybe_flush()
 
 
 class WSStream:
@@ -218,18 +224,21 @@ class WSStream:
         self.tcp.send(ts_ns, True, _http_block(request))
         self.tcp.send(ts_ns, False, _http_block(['HTTP/1.1 101 Switching Protocols', 'Upgrade: websocket',
                                                  'Connection: Upgrade', f'Sec-WebSocket-Accept: {WS_ACCEPT}']))
+        pcap.maybe_flush()
 
     def message(self, ts_ns: int, data: Union[str, bytes]):
         if isinstance(data, str):
             self.tcp.send(ts_ns, False, ws_frame(data.encode(), 0x1, False))
         else:
             self.tcp.send(ts_ns, False, ws_frame(bytes(data), 0x2, False))
+        self.tcp.pcap.maybe_flush()
 
     def sent(self, ts_ns: int, data: Union[str, bytes]):
         if isinstance(data, str):
             self.tcp.send(ts_ns, True, ws_frame(data.encode(), 0x1, True))
         else:
             self.tcp.send(ts_ns, True, ws_frame(bytes(data), 0x2, True))
+        self.tcp.pcap.maybe_flush()
 
     def close(self, ts_ns: int):
         self.tcp.close(ts_ns)
@@ -261,6 +270,7 @@ class HTTPStream:
         head = ['HTTP/1.1 200 OK', 'Content-Type: application/json; charset=utf-8',
                 f'Content-Length: {len(response)}', 'Connection: keep-alive']
         self.tcp.send(ts_ns, False, _http_block(head) + response)
+        self.tcp.pcap.maybe_flush()
 
     def close(self, ts_ns: int):
         self.tcp.close(ts_ns)
@@ -296,6 +306,7 @@ class HTTPSession:
 class Capture:
     ws: List[WSSession] = field(default_factory=list)
     http: List[HTTPSession] = field(default_factory=list)
+    truncated: Dict[str, int] = field(default_factory=dict)
 
 
 class _Direction:
@@ -316,35 +327,81 @@ class _Direction:
         return self.chunks[bisect_right(self.starts, offset) - 1][0]
 
 
-def _iter_records(path: str):
-    with open(path, 'rb') as raw:
-        compressed = raw.read(4) == ZSTD_MAGIC
+READ_CHUNK = 1 << 16
+_RECORD = struct.Struct('<IIII')
 
-    with (zstd_open_read(path) if compressed else open(path, 'rb')) as fp:
-        header = fp.read(24)
 
-        if len(header) < 24:
-            raise ValueError(f'{path}: truncated pcap header')
-        magic = struct.unpack('<I', header[:4])[0]
+class _ZstdChunks:
+    def __init__(self, fp):
+        self.fp = fp
+        self.ended = True
 
-        if magic != PCAP_MAGIC_NS:
-            raise ValueError(f'{path}: not a cryptofeed capture (magic 0x{magic:08x}, expected nanosecond pcap 0x{PCAP_MAGIC_NS:08x})')
+    def __iter__(self):
+        decoder = zstd_decompressor()
 
-        while True:
-            rec = fp.read(16)
+        while data := self.fp.read(READ_CHUNK):
+            while data:
+                if decoder.eof:
+                    decoder = zstd_decompressor()
 
-            if not rec:
-                return
-            if len(rec) < 16:
-                raise ValueError(f'{path}: truncated record header')
+                yield decoder.decompress(data)
+                data = decoder.unused_data if decoder.eof else b''
 
-            sec, nsec, caplen, origlen = struct.unpack('<IIII', rec)
-            frame = fp.read(caplen)
+        self.ended = decoder.eof
 
-            if len(frame) < caplen:
-                raise ValueError(f'{path}: truncated record')
 
-            yield sec * 1_000_000_000 + nsec, frame
+def _iter_records(path: str, strict: bool = True, truncated: Optional[Dict[str, int]] = None):
+    path = os.fsdecode(path)
+    with open(path, 'rb') as fp:
+        head = fp.read(4)
+        fp.seek(0)
+        zstd = _ZstdChunks(fp) if head == ZSTD_MAGIC or (path.endswith('.zst') and ZSTD_MAGIC.startswith(head)) else None
+        buf = b''
+        header = False
+
+        for chunk in zstd if zstd is not None else iter(lambda: fp.read(READ_CHUNK), b''):
+            buf = buf + chunk if buf else chunk
+            pos = 0
+
+            if not header:
+                if len(buf) < 24:
+                    continue
+
+                magic = struct.unpack_from('<I', buf)[0]
+                if magic != PCAP_MAGIC_NS:
+                    raise ValueError(f'{path}: not a cryptofeed capture (magic 0x{magic:08x}, expected nanosecond pcap 0x{PCAP_MAGIC_NS:08x})')
+
+                header = True
+                pos = 24
+
+            while len(buf) - pos >= 16:
+                sec, nsec, caplen, origlen = _RECORD.unpack_from(buf, pos)
+
+                if caplen != origlen or caplen > 54 + MAX_SEGMENT:
+                    raise ValueError(f'{path}: malformed record header')
+
+                if len(buf) - pos - 16 < caplen:
+                    break
+
+                yield sec * 1_000_000_000 + nsec, buf[pos + 16:pos + 16 + caplen]
+                pos += 16 + caplen
+
+            buf = buf[pos:]
+
+    if zstd is not None and not zstd.ended:
+        if strict:
+            raise EOFError(f'{path}: compressed capture ended before the end of its zstd frame - its recorder was not closed')
+
+        LOG.warning('%s: the recorder was not closed (killed or crashed) - read up to the last complete record%s', path, f', dropped {len(buf)} bytes of an incomplete record' if buf else '')
+        if truncated is not None:
+            truncated[path] = len(buf)
+
+        return
+
+    if not header:
+        raise ValueError(f'{path}: truncated pcap header')
+    if buf:
+        raise ValueError(f'{path}: truncated record header' if len(buf) < 16 else f'{path}: truncated record')
 
 
 def _parse_headers(block: bytes) -> Tuple[str, Dict[str, str]]:
@@ -470,6 +527,8 @@ def _parse_http_session(client: _Direction, server: _Direction, client_port: int
     while offset < len(data):
         _, headers, offset = _split_http_head(data, offset, context)
         n = int(headers.get('content-length', 0))
+        if len(data) - offset < n:
+            raise ValueError(f'{context}: truncated HTTP response body')
         responses.append(data[offset:offset + n].decode())
         offset += n
 
@@ -481,7 +540,7 @@ def _parse_http_session(client: _Direction, server: _Direction, client_port: int
     return session
 
 
-def read_capture(paths: Union[str, List[str]]) -> Capture:
+def read_capture(paths: Union[str, List[str]], strict: bool = False) -> Capture:
     if isinstance(paths, str):
         paths = [paths]
 
@@ -491,7 +550,7 @@ def read_capture(paths: Union[str, List[str]]) -> Capture:
 
     for path in paths:
         streams = {}
-        for ts_ns, frame in _iter_records(path):
+        for ts_ns, frame in _iter_records(path, strict, capture.truncated):
             if len(frame) < 54 or frame[12:14] != b'\x08\x00':
                 raise ValueError(f'{path}: unexpected non-IPv4 frame')
             if frame[23] != 6 or (frame[14] >> 4) != 4 or (frame[14] & 0x0f) != 5:
