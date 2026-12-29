@@ -2,13 +2,20 @@
 
 ### 3.0.6
 * Bugfix: Gemini `tick_size` in the symbol info is the price increment (`quote_increment`) instead of the order quantity step
+* Bugfix: HTX Swap trade amounts are the contracts traded instead of twice that; HTX reports `amount` as the sum of both sides of the trade
+* Bugfix: Publish restored NBBO quotes after a symbol loses its last bid or ask, even when the prices and sizes are unchanged
 * Bugfix: Deribit options with a fractional strike keep it in their symbol instead of being rounded down onto one another
 * Bugfix: Bitget `1M` candles stop at the start of the next calendar month instead of 30 days after they open
 * Bugfix: HTX `1M` and `1Y` candles end at the end of the calendar month or year (Singapore time) instead of 30 or 365 days after they open
 * Bugfix: Crypto.com `1M` candles end at the end of the calendar month instead of 30 days after they open
+* Bugfix: Phemex `1M`, `1Q` and `1Y` candles stop at the start of the next calendar month, quarter or year instead of 30, 90 or 360 days after they open
 * Bugfix: `BookMongo` retries now keep already-encoded book documents intact instead of raising `TypeError` on the boolean `delta` field
 * Bugfix: `OrderBook.from_dict` converts the string price keys written by `to_dict()` back to Decimal, so the restored book is sorted by price, not as text
 * Bugfix: KuCoin Futures / Kraken Futures rename only the `XBT` currency itself to `BTC`, so `AIXBT` contracts are no longer listed as `AIBTC-USDT-PERP` and `AIBTC-USD-PERP`
+* Bugfix: Coinbase allows no more than 30 `L2_BOOK` symbols on each websocket connection
+* Bugfix: various connection improvements
+* Bugfix: Bitfinex raises `ValueError` for `number_of_price_points=1` with checksum validation on
+* Bugfix: Deribit raises `UnsupportedDataFeed` for a feed with only TRADES or LIQUIDATIONS on spot pairs
 
 ### 3.0.5 (2026-11-18)
 * Bugfix: Remove withdrawn venue quotes from NBBO when an order-book side becomes empty

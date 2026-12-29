@@ -26,10 +26,16 @@ LOG = logging.getLogger(__name__)
 
 class OKX(Feed):
     id = OKX_str
-    keepalive_interval = 15.0
+    keepalive_interval = 1.0
+    ping_interval = 15.0
 
     async def keepalive(self, conn: AsyncConnection):
-        await conn.write('ping')
+        unsent = self._unsent[conn.uuid]
+        if unsent:
+            await conn.write(unsent.pop(0))
+        if time.monotonic() >= self._ping_due[conn.uuid]:
+            self._ping_due[conn.uuid] = time.monotonic() + self.ping_interval
+            await conn.write('ping')
 
     provides_sequence_number = True
     validates_sequence_number = True
@@ -58,6 +64,7 @@ class OKX(Feed):
     option_instruments = '/api/v5/public/instruments?instType=OPTION&uly={}'
     default_option_underlyings = ('BTC-USD', 'ETH-USD')
     request_limit = 20
+    subscribe_batch = 250
 
     @classmethod
     def timestamp_normalize(cls, ts: float) -> float:
@@ -169,6 +176,8 @@ class OKX(Feed):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.seq_no = {}
+        self._unsent = {}
+        self._ping_due = {}
 
     def _candle_stop(self, start: float) -> float:
         if self.candle_interval == '1M':
@@ -417,8 +426,12 @@ class OKX(Feed):
             for pair in self._supported(chan, pairs):
                 channels.append(self.build_subscription(chan, pair))
 
-        if channels:
-            await connection.write(json.dumps({"op": "subscribe", "args": channels}))
+        requests = [json.dumps({"op": "subscribe", "args": channels[start:start + self.subscribe_batch]}) for start in range(0, len(channels), self.subscribe_batch)]
+        self._unsent[connection.uuid] = requests[1:]
+        self._ping_due[connection.uuid] = time.monotonic() + self.ping_interval
+
+        if requests:
+            await connection.write(requests[0])
 
     def _supported(self, channel: str, pairs: list) -> list:
         '''

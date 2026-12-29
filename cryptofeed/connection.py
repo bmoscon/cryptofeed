@@ -336,7 +336,7 @@ class WebsocketEndpoint:
     options: dict = None
 
     def __post_init__(self):
-        defaults = {'ping_interval': 20, 'ping_timeout': 60, 'max_size': None, 'max_queue': 1024}
+        defaults = {'ping_interval': 20, 'ping_timeout': 60, 'max_size': None, 'max_queue': 1024, 'close_timeout': 1.0}
         if self.options:
             defaults.update(self.options)
         self.options = defaults

@@ -18,7 +18,7 @@ async def test_open_interest_is_single_side():
     feed._std_symbol = lambda symbol, market: 'BTC-USDT-PERP'
     feed.std_symbol_to_exchange_symbol = lambda symbol: 'BTCUSDT'
     feed.callback = AsyncMock()
-    conn = SimpleNamespace(subscription={'open_interest': ['BTCUSDT']})
+    conn = SimpleNamespace(subscription={'open_interest': ['BTCUSDT']}, uuid='BYBIT.ws.1')
     snapshot = {
         'topic': 'tickers.BTCUSDT',
         'type': 'snapshot',
