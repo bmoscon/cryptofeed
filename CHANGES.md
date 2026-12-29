@@ -1,6 +1,7 @@
 ## Changelog
 
 ### 3.0.6
+* Bugfix: Publish restored NBBO quotes after a symbol loses its last bid or ask, even when the prices and sizes are unchanged
 * Bugfix: Deribit options with a fractional strike keep it in their symbol instead of being rounded down onto one another
 * Bugfix: Bitget `1M` candles stop at the start of the next calendar month instead of 30 days after they open
 * Bugfix: HTX `1M` and `1Y` candles end at the end of the calendar month or year (Singapore time) instead of 30 or 365 days after they open
