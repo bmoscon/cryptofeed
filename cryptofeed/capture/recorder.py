@@ -5,6 +5,8 @@ Please see the LICENSE file for the terms and conditions
 associated with this software.
 '''
 import asyncio
+import inspect
+import itertools
 import logging
 import os
 import re
@@ -25,6 +27,55 @@ LOG = logging.getLogger('cryptofeed.capture')
 
 metadata_VERSION = 1
 _CONN_KIND = re.compile(r'\.(?:ws|http)\.')
+_UNRECORDED_OPTIONS = frozenset(('symbols', 'channels', 'subscription', 'config', 'callbacks', 'exceptions', 'http_proxy', 'timeout', 'timeout_interval', 'retries', 'delay_start', 'log_message_on_error', 'shutdown_timeout'))
+LAYOUT_ATTRIBUTES = ('per_connection_limit', 'max_url_length', 'max_args_chars', 'l2_products_per_connection')
+
+
+def _json_value(value) -> bool:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return True
+    if isinstance(value, (list, tuple)):
+        return all(_json_value(v) for v in value)
+    if isinstance(value, dict):
+        return all(isinstance(k, str) and _json_value(v) for k, v in value.items())
+    return False
+
+
+def feed_options(feed) -> dict:
+    from cryptofeed.exchanges import EXCHANGE_MAP
+    from cryptofeed.feed import Feed
+
+    options = {}
+    for cls in reversed(EXCHANGE_MAP.get(feed.id, Feed).__mro__):
+        init = vars(cls).get('__init__')
+        if init is None or cls is object:
+            continue
+
+        for name, param in list(inspect.signature(init).parameters.items())[1:]:
+            if param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD) or name in _UNRECORDED_OPTIONS or not hasattr(feed, name):
+                continue
+
+            value = getattr(feed, name)
+            if _json_value(value):
+                options[name] = value
+
+    return options
+
+
+def _create_unique(stem: str, ext: str) -> str:
+    for n in itertools.count():
+        base = f'{stem}-{n}' if n else stem
+
+        try:
+            with open(base + ext, 'xb'):
+                pass
+        except FileExistsError:
+            continue
+
+        if not any(os.path.exists(base + other) for other in ('.pcap', '.pcap.zst', '.meta.json') if other != ext):
+            return base + ext
+
+        os.remove(base + ext)
 
 
 def capture_basename(path: str) -> str:
@@ -72,7 +123,7 @@ class PcapRecorder:
         if os.path.isdir(path) or path.endswith(os.sep):
             os.makedirs(path, exist_ok=True)
             ext = '.pcap.zst' if compress else '.pcap'
-            path = os.path.join(path, time.strftime('cryptofeed-%Y%m%d-%H%M%S') + ext)
+            path = _create_unique(os.path.join(path, time.strftime('cryptofeed-%Y%m%d-%H%M%S') + f'-{os.getpid()}'), ext)
         else:
             parent = os.path.dirname(os.path.abspath(path))
             os.makedirs(parent, exist_ok=True)
@@ -102,15 +153,8 @@ class PcapRecorder:
             'symbols': [str(s) for s in feed._init_symbols] if feed._init_symbols else feed._init_symbols,
             'channels': list(feed._init_channels) if feed._init_channels else feed._init_channels,
             'subscription': {chan: [str(s) for s in syms] for chan, syms in feed._init_subscription.items()} if feed._init_subscription else feed._init_subscription,
-            'kwargs': {
-                'candle_interval': getattr(feed, 'candle_interval', None),
-                'candle_closed_only': feed.candle_closed_only,
-                'trade_history': feed.trade_history,
-                'candle_history': feed.candle_history,
-                'liquidation_history': feed.liquidation_history,
-                'max_depth': feed.max_depth,
-                'sandbox': feed.sandbox,
-            },
+            'kwargs': feed_options(feed),
+            'layout': {name: getattr(feed, name) for name in LAYOUT_ATTRIBUTES if hasattr(feed, name)},
         })
         self._dirty = True
 
@@ -294,7 +338,7 @@ class PcapRecorder:
             'streams': self._streams_meta,
         }
 
-        tmp = path + '.tmp'
+        tmp = f'{path}.{os.getpid()}.tmp'
         try:
             with open(tmp, 'w', encoding='utf-8') as fp:
                 fp.write(json.dumps(doc))

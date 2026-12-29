@@ -11,7 +11,7 @@ ZSTD_MAGIC = b'\x28\xb5\x2f\xfd'
 DEFAULT_LEVEL = 3
 
 try:
-    from compression.zstd import ZstdFile as _ZstdFile
+    from compression.zstd import ZstdDecompressor as _ZstdDecompressor, ZstdFile as _ZstdFile
 
     BACKEND = 'compression.zstd'
 
@@ -20,6 +20,9 @@ try:
 
     def open_read(path: str):
         return _ZstdFile(path, 'rb')
+
+    def decompressor():
+        return _ZstdDecompressor()
 
 except ImportError:
     try:
@@ -33,6 +36,9 @@ except ImportError:
         def open_read(path: str):
             return io.BufferedReader(_zstandard.open(path, 'rb'))
 
+        def decompressor():
+            return _zstandard.ZstdDecompressor().decompressobj()
+
     except ImportError:
         try:
             import pyzstd as _pyzstd
@@ -45,10 +51,13 @@ except ImportError:
             def open_read(path: str):
                 return _pyzstd.ZstdFile(path, 'rb')
 
+            def decompressor():
+                return _pyzstd.ZstdDecompressor()
+
         except ImportError:
             BACKEND = None
 
             def _unavailable(*args, **kwargs):
                 raise RuntimeError("must install zstandard")
 
-            open_write = open_read = _unavailable
+            open_write = open_read = decompressor = _unavailable

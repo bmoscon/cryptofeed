@@ -4,13 +4,16 @@ Copyright (C) 2017-2026 Bryant Moscon - bmoscon@gmail.com
 Please see the LICENSE file for the terms and conditions
 associated with this software.
 '''
+import asyncio
 import logging
-from collections import defaultdict
+import time
+from collections import Counter, defaultdict
 from decimal import Decimal
 from typing import Dict, Tuple
 
 from cryptofeed import _json as json
 from cryptofeed.connection import AsyncConnection, RestEndpoint, Routes, WebsocketEndpoint
+from cryptofeed.connection_handler import TRANSIENT
 from cryptofeed.defines import BUY, HYPERLIQUID, L1_BOOK, L2_BOOK, PERPETUAL, SELL, SPOT, TRADES
 from cryptofeed.feed import Feed
 from cryptofeed.symbols import Symbol
@@ -21,6 +24,19 @@ LOG = logging.getLogger(__name__)
 
 
 class Hyperliquid(Feed):
+    """
+    Hyperliquid limits websocket use per IP address, and the limits are shared by every Hyperliquid feed and
+    client on the host: at most 1,000 subscriptions, and at most 2,000 messages sent per minute across all
+    connections. The venue refuses what goes past either limit with an error that does not name the
+    subscription, and keeps the connection open.
+
+    A feed holds one subscription per channel and symbol, so one that needs more than 1,000 raises ValueError.
+    Subscribe messages go out in a burst of up to 1,000 and then at 15 a second, written while the connection
+    reads, so a reconnect's resubscribe within a minute of the previous one stays under the message limit.
+    Subscriptions the venue still refuses, because other clients on the host use part of the limits, are named
+    in one WARNING per connection, once every subscription has been answered (or, if the connection closes first,
+    at the next subscribe or at shutdown).
+    """
     id = HYPERLIQUID
     keepalive_interval = 30.0
 
@@ -41,6 +57,10 @@ class Hyperliquid(Feed):
     request_limit = 20
     valid_depths = [20]
     book_depth = 20
+    MAX_SUBSCRIPTIONS = 1000
+    SUBSCRIBE_BURST = 1000
+    SUBSCRIBE_RATE = 15.0
+    REFUSALS = ('Cannot subscribe to more than', 'Cannot send more than')
 
     @classmethod
     def timestamp_normalize(cls, ts: int) -> float:
@@ -84,21 +104,96 @@ class Hyperliquid(Feed):
         super().__init__(**kwargs)
         if self.max_depth and self.max_depth > self.book_depth:
             raise ValueError(f'{self.id} serves a book exactly {self.book_depth} levels deep and offers no way to request more; {self.max_depth} was asked for')
+        self._budget = float(self.SUBSCRIBE_BURST)
+        self._budget_at = time.monotonic()
+        self._subscribing = None
+        self._refused = {}
         self._reset()
 
+    def _subscription_resolved(self):
+        count = sum(map(len, self.subscription.values()))
+        if count > self.MAX_SUBSCRIPTIONS:
+            raise ValueError(f'{self.id} allows at most {self.MAX_SUBSCRIPTIONS} websocket subscriptions per IP address, shared by every Hyperliquid feed on the host; this feed needs {count}, one per channel and symbol')
+
     def _reset(self):
+        if self._subscribing is not None:
+            self._subscribing.cancel()
+            self._subscribing = None
+
+        self._report_refusals(closed=True)
         self._l2_book = {}
         self._acked = []
+        self._unanswered = {}
+        self._refused = {}
+
+    async def shutdown(self):
+        if self._subscribing is not None:
+            self._subscribing.cancel()
+
+        self._report_refusals(closed=True)
+        return await super().shutdown()
+
+    def _refill(self):
+        now = time.monotonic()
+        self._budget = min(self.SUBSCRIBE_BURST, self._budget + (now - self._budget_at) * self.SUBSCRIBE_RATE)
+        self._budget_at = now
+
+    async def _send_subscribe(self, conn: AsyncConnection, channel: str, symbol: str):
+        self._unanswered[channel, symbol] = None
+        await conn.write(json.dumps({
+            'method': 'subscribe',
+            'subscription': {'type': channel, 'coin': symbol}
+        }))
+
+    async def _subscribe_paced(self, conn: AsyncConnection, pending: list):
+        try:
+            for channel, symbol in pending:
+                self._refill()
+                self._budget -= 1
+                await asyncio.sleep(max(0.0, -self._budget) / self.SUBSCRIBE_RATE)
+                await self._send_subscribe(conn, channel, symbol)
+        except TRANSIENT:
+            return
+        except Exception:
+            LOG.error('%s: subscribing failed - restarting the connection', self.id, exc_info=True)
+            await conn.close()
+            return
+
+        self._subscribing = None
+        self._report_refusals()
 
     async def subscribe(self, conn: AsyncConnection):
         self._reset()
         self.trade_watermark.expect(self.exchange_symbol_to_std_symbol(coin) for coin in conn.subscription.get(self.std_channel_to_exchange(TRADES), ()))
-        for channel, symbols in conn.subscription.items():
-            for symbol in symbols:
-                await conn.write(json.dumps({
-                    'method': 'subscribe',
-                    'subscription': {'type': channel, 'coin': symbol}
-                }))
+        pending = [(channel, symbol) for channel, symbols in conn.subscription.items() for symbol in symbols]
+        ready = len(pending)
+
+        if getattr(conn, 'paced', True):
+            self._refill()
+            ready = min(ready, max(0, int(self._budget)))
+            self._budget -= ready
+
+        for channel, symbol in pending[:ready]:
+            await self._send_subscribe(conn, channel, symbol)
+
+        if ready < len(pending):
+            self._subscribing = asyncio.create_task(self._subscribe_paced(conn, pending[ready:]), name=f'{self.id}.subscribe')
+
+    def _report_refusals(self, closed: bool = False):
+        if not self._refused or (not closed and (self._unanswered or self._subscribing is not None)):
+            return
+
+        refused = defaultdict(list)
+        for channel, coin in self._refused:
+            refused[self.exchange_channel_to_std(channel)].append(self.exchange_symbol_to_std_symbol(coin))
+
+        LOG.warning('%s: the venue refused %d %s (%s)%s %s. Hyperliquid limits websocket subscriptions and messages per IP address, shared by every client on the host',
+                    self.id, len(self._refused), 'subscription' if len(self._refused) == 1 else 'subscriptions',
+                    ', '.join(f'{count} x {reason!r}' for reason, count in Counter(self._refused.values()).items()),
+                    ' before the connection closed:' if closed else '; this connection gets no data for',
+                    '; '.join(f'{channel}: {", ".join(symbols)}' for channel, symbols in refused.items()))
+
+        self._refused = {}
 
     async def _trades(self, msg: dict, timestamp: float):
         if msg['data']:
@@ -170,8 +265,23 @@ class Hyperliquid(Feed):
             subscription = msg['data'].get('subscription', {})
             if subscription.get('type') == self.std_channel_to_exchange(TRADES):
                 self._acked.append(self.exchange_symbol_to_std_symbol(subscription['coin']))
+
+            key = (subscription.get('type'), subscription.get('coin'))
+            self._unanswered.pop(key, None)
+            reason = self._refused.pop(key, None)
+            if reason is not None:
+                LOG.error('%s: venue reported an error: %s', self.id, reason)
+
+            self._report_refusals()
         elif channel == 'error':
-            LOG.error('%s: venue reported an error: %s', self.id, msg.get('data'))
+            reason = msg.get('data')
+            if self._unanswered and isinstance(reason, str) and reason.startswith(self.REFUSALS):
+                key = next(iter(self._unanswered))
+                del self._unanswered[key]
+                self._refused[key] = reason
+                self._report_refusals()
+            else:
+                LOG.error('%s: venue reported an error: %s', self.id, reason)
         elif channel == 'pong':
             pass
         else:
