@@ -10,7 +10,7 @@ from typing import Tuple, Dict
 
 from cryptofeed.connection import RestEndpoint, Routes, WebsocketEndpoint
 from cryptofeed.defines import BINANCE_FUTURES, FUNDING, LIQUIDATIONS, OPEN_INTEREST
-from cryptofeed.exchanges.binance import BinanceBase, _chunk
+from cryptofeed.exchanges.binance import BinanceBase
 
 LOG = logging.getLogger(__name__)
 
@@ -59,8 +59,7 @@ class BinanceFutures(BinanceBase):
 
         addresses = []
         for route, names in routed.items():
-            base = f'{self.address}/{route}/stream?streams='
-            addresses.extend(base + '/'.join(chunk) for chunk in _chunk(names, self.per_connection_limit))
+            addresses.extend(self._stream_urls(f'{self.address}/{route}/stream?streams=', names))
         return addresses[0] if len(addresses) == 1 else addresses
 
     def _covered(self, last_update_id: int, msg: dict) -> bool:

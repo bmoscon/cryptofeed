@@ -34,6 +34,7 @@ class Upbit(Feed):
         L1_BOOK: L1_BOOK,
     }
     request_limit = 10
+    _rejected = frozenset()
 
     @classmethod
     def timestamp_normalize(cls, ts: float) -> float:
@@ -176,9 +177,26 @@ class Upbit(Feed):
 
         msg = json.loads(msg, parse_float=Decimal)
 
-        if msg['ty'] == "trade":
+        if 'error' in msg:
+            error = msg['error'] if isinstance(msg['error'], dict) else {'message': msg['error']}
+            name = error.get('name')
+
+            if name in self._rejected:
+                LOG.debug("%s: request rejected again by the exchange: %s: %s", conn.uuid, name, error.get('message'))
+            else:
+                self._rejected = self._rejected | {name}
+                LOG.error("%s: request rejected by the exchange: %s: %s", conn.uuid, name, error.get('message'))
+
+            await conn.close()
+            return
+
+        if self._rejected:
+            self._rejected = frozenset()
+
+        msg_type = msg.get('ty')
+        if msg_type == "trade":
             await self._trade(msg, timestamp)
-        elif msg['ty'] == "orderbook":
+        elif msg_type == "orderbook":
             # three channels ride this stream, so check the symbol per channel
             if msg['cd'] in conn.subscription.get(L2_BOOK, []):
                 await self._book(msg, timestamp)

@@ -38,7 +38,7 @@ class RetryPolicy:
     max_delay: float = 60.0
 
     def delay(self, attempt: int) -> float:
-        d = min(self.base * (2 ** (attempt - 1)), self.max_delay)
+        d = min(self.base * (2 ** min(attempt - 1, 64)), self.max_delay)
         if self.jitter:
             d *= random.uniform(1.0, 1.5)
         return d
@@ -394,14 +394,14 @@ class BackendQueue:
             async with asyncio.timeout(deadline):
                 while pending:
                     batch = pending[:self.batch_max]
-                    await self._write_with_retry(batch)
                     del pending[:len(batch)]
+                    await self._write_with_retry(batch)
         except TimeoutError:
             LOG.warning('%s: flush deadline (%.1fs) hit - %d messages dropped',
-                        type(self).__name__, deadline, len(pending))
+                        type(self).__name__, deadline, len(pending) + len(self._inflight))
         finally:
+            self._dropped_failed += len(pending) + len(self._inflight)
             self._inflight = []
-            self._dropped_failed += len(pending)
 
     async def connect(self):
         pass
