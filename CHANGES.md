@@ -1,6 +1,7 @@
 ## Changelog
 
 ### 3.0.6
+* Bugfix: HTX Swap trade amounts are the contracts traded instead of twice that; HTX reports `amount` as the sum of both sides of the trade
 * Bugfix: Publish restored NBBO quotes after a symbol loses its last bid or ask, even when the prices and sizes are unchanged
 * Bugfix: Deribit options with a fractional strike keep it in their symbol instead of being rounded down onto one another
 * Bugfix: Bitget `1M` candles stop at the start of the next calendar month instead of 30 days after they open

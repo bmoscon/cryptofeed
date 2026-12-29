@@ -104,13 +104,16 @@ class HTXSwap(Feed):
     async def _trade(self, msg: dict, timestamp: float):
         """
         {
-            'ch': 'market.btcusd.trade.detail',
-            'ts': 1549773923965,
+            'ch': 'market.BTC-USDT.trade.detail',
+            'ts': 1787582029594,
             'tick': {
-                'id': 100065340982,
-                'ts': 1549757127140,
-                'data': [{'id': '10006534098224147003732', 'amount': Decimal('0.0777'), 'price': Decimal('3669.69'), 'direction': 'buy', 'ts': 1549757127140}]}
+                'id': 100126931117933,
+                'ts': 1787582029592,
+                'data': [{'amount': 2, 'quantity': 0.002, 'trade_turnover': 159.3846, 'ts': 1787582029592, 'id': 1001269311179330000, 'price': 79692.3, 'direction': 'buy'}]}
         }
+
+        amount is in contracts and counts both sides of the trade ("Sum of both buy and sell sides"),
+        so the size traded is half of it
         """
         pair = msg['ch'].split('.')[1]
         symbol = self.exchange_symbol_to_std_symbol(pair)
@@ -119,7 +122,7 @@ class HTXSwap(Feed):
                 self.id,
                 symbol,
                 BUY if trade['direction'] == 'buy' else SELL,
-                Decimal(trade['amount']),
+                Decimal(trade['amount']) / 2,
                 Decimal(trade['price']),
                 self.timestamp_normalize(trade['ts']),
                 id=str(trade['id']),
