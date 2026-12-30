@@ -144,6 +144,9 @@ class Kraken(Feed):
         }
         """
         for update in msg['data']:
+            if not update['bid'] or not update['ask']:
+                # a side of the book is empty
+                continue
             t = Ticker(
                 self.id,
                 self.exchange_symbol_to_std_symbol(update['symbol']),

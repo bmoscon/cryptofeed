@@ -96,6 +96,9 @@ class HTX(Feed):
             }
         }
         """
+        if not msg['tick']['bid'] or not msg['tick']['ask']:
+            # a side of the book is empty
+            return
         t = Ticker(
             self.id,
             self.exchange_symbol_to_std_symbol(msg['ch'].split('.')[1]),
