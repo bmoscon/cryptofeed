@@ -177,7 +177,7 @@ class Bitget(Feed):
         for entry in msg['data']:
             ts = self.timestamp_normalize(entry['ts'])
 
-            if wanted[TICKER] and entry['bidPr'] and entry['askPr']:
+            if wanted[TICKER] and entry.get('bidPr') and entry.get('askPr'):
                 t = Ticker(
                     self.id,
                     symbol,
