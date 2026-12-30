@@ -43,6 +43,9 @@ class Gate(SnapshotSync, Feed):
         TICKER: 'spot.tickers',
         CANDLES: 'spot.candlesticks'
     }
+    # Gate spot still lists Nano under its pre-2021 code, the other exchanges use XNO.
+    # Only the normalized symbol changes, the venue symbol stays NANO_USDT.
+    std_assets = {'NANO': 'XNO'}
 
     @classmethod
     def _parse_symbol_data(cls, data: dict) -> Tuple[Dict, Dict]:
@@ -52,7 +55,7 @@ class Gate(SnapshotSync, Feed):
         for entry in data:
             if entry["trade_status"] != "tradable":
                 continue
-            s = Symbol(entry['base'], entry['quote'])
+            s = Symbol(*(cls.std_assets.get(asset, asset) for asset in (entry['base'], entry['quote'])))
             ret[s.normalized] = entry['id']
             info['instrument_type'][s.normalized] = s.type
         return ret, info
