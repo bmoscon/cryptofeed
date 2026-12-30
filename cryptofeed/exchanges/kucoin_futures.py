@@ -22,6 +22,8 @@ class KuCoinFutures(KuCoin):
     TRADE_TYPE = 'FUTURES'
     rest_endpoints = [RestEndpoint('https://api-futures.kucoin.com', routes=Routes('/api/v1/contracts/active', l2book='/api/v1/level2/snapshot?symbol={}'))]
     CONTRACT_TYPES = {'FFWCSX': PERPETUAL, 'FFICSX': FUTURES}
+    # KuCoin has no 6hour klines for futures, it accepts the subscription and sends nothing
+    valid_candle_intervals = KuCoin.valid_candle_intervals - {'6h'}
 
     @classmethod
     def _parse_symbol_data(cls, data: dict) -> Tuple[Dict, Dict]:
