@@ -89,7 +89,8 @@ class KuCoin(Feed):
             Decimal(data['c']),
             Decimal(data['h']),
             Decimal(data['l']),
-            Decimal(data['v']),
+            # v counts both sides of each trade, twice what the trade channel adds up to
+            Decimal(data['v']) / 2,
             closed,
             msg['P'] / 1_000_000_000,
             raw=msg
