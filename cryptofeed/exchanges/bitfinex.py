@@ -117,7 +117,7 @@ class Bitfinex(Feed):
 
         self.number_of_price_points = number_of_price_points
         self.book_frequency = book_frequency
-        self.handlers = {}  # maps a channel id to a function
+        self.handlers = defaultdict(dict)  # maps conn.uuid -> {channel id: handler}
         self.order_map = defaultdict(dict)
         self.seq_no = defaultdict(int)
         self._conf_flags = {}
@@ -150,6 +150,7 @@ class Bitfinex(Feed):
         if conn.uuid in self.seq_no:
             del self.seq_no[conn.uuid]
         self._conf_flags.pop(conn.uuid, None)
+        self.handlers.pop(conn.uuid, None)
 
         if self.std_channel_to_exchange(L3_BOOK) in conn.subscription:
             for pair in conn.subscription[self.std_channel_to_exchange(L3_BOOK)]:
@@ -376,7 +377,7 @@ class Bitfinex(Feed):
                 raise MissingSequenceNumber
 
             self.seq_no[conn.uuid] = seq_no
-            chan_handler = self.handlers.get(msg[0])
+            chan_handler = self.handlers.get(conn.uuid, {}).get(msg[0])
 
             if chan_handler is None:
                 if msg[1] != 'hb':
@@ -428,7 +429,7 @@ class Bitfinex(Feed):
 
         LOG.debug('%s: Register channel=%s pair=%s funding=%s %s -> %s()', conn.uuid, msg['channel'], pair, is_funding,
                   '='.join(list(msg.items())[-1]), handler.__name__ if hasattr(handler, '__name__') else handler.func.__name__)
-        self.handlers[msg['chanId']] = handler
+        self.handlers[getattr(conn, 'uuid', None)][msg['chanId']] = handler
 
     async def subscribe(self, connection: AsyncConnection):
         self.__reset(connection)
