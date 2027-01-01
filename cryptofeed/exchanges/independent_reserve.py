@@ -195,15 +195,18 @@ class IndependentReserve(Feed):
             size = Decimal(msg['Data']['Volume'])
 
             if size == 0:
-                del book.book[side][price][uuid]
-                if len(book.book[side][price]) == 0:
-                    del book.book[side][price]
-                del orders[uuid]
-            else:
-                book.book[side][price][uuid] = size
+                orders.pop(uuid)
+                if price in book.book[side] and uuid in book.book[side][price]:
+                    del book.book[side][price][uuid]
+                    if len(book.book[side][price]) == 0:
+                        del book.book[side][price]
+                    delta[side].append((uuid, price, Decimal(0)))
+                    return delta
+                return None
+            book.book[side][price][uuid] = size
             delta[side].append((uuid, price, size))
         else:
-            raise ValueError("%s: Invalid OrderBook event message of type %s", self.id, msg)
+            raise ValueError("%s: Invalid OrderBook event message of type %s" % (self.id, msg))
         return delta
 
     def _sync(self, base: str, quotes: list, msg: dict):
