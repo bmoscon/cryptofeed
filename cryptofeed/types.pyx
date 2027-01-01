@@ -190,6 +190,12 @@ cdef class Liquidation:
         return hash(self.__repr__())
 
 
+def _optional_decimal(value):
+    if value is None or value == '':
+        return None
+    return Decimal(value)
+
+
 cdef class Funding:
     cdef readonly str exchange
     cdef readonly str symbol
@@ -220,11 +226,11 @@ cdef class Funding:
         return Funding(
             data['exchange'],
             data['symbol'],
-            Decimal(data['mark_price']) if data['mark_price'] else data['mark_price'],
-            Decimal(data['rate']) if data['rate'] else data['rate'],
+            _optional_decimal(data.get('mark_price')),
+            _optional_decimal(data.get('rate')),
             data['next_funding_time'],
             data['timestamp'],
-            predicted_rate=Decimal(data['predicted_rate']) if data['predicted_rate'] else data['predicted_rate'],
+            predicted_rate=_optional_decimal(data.get('predicted_rate')),
         )
 
     cpdef dict to_dict(self, numeric_type=None, none_to=False):
