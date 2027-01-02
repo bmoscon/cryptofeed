@@ -18,6 +18,7 @@
 * Bugfix: various connection improvements
 * Bugfix: Bitfinex raises `ValueError` for `number_of_price_points=1` with checksum validation on
 * Bugfix: Deribit raises `UnsupportedDataFeed` for a feed with only TRADES or LIQUIDATIONS on spot pairs
+* Bugfix: Phemex ignores incremental L2 book updates that arrive before a snapshot, omits no-op deletes for absent prices from deltas, and filters zero-quantity levels from snapshots
 
 ### 3.0.5 (2026-11-18)
 * Bugfix: Remove withdrawn venue quotes from NBBO when an order-book side becomes empty

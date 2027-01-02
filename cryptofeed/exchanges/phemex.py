@@ -102,17 +102,28 @@ class Phemex(Feed):
     async def _l2_update(self, symbol: str, levels: dict, snapshot: bool, ts: float, timestamp: float):
         if snapshot:
             delta = None
-            self._l2_book[symbol] = OrderBook(self.id, symbol, max_depth=self.max_depth, bids=dict(levels[BID]), asks=dict(levels[ASK]))
+            self._l2_book[symbol] = OrderBook(
+                self.id,
+                symbol,
+                max_depth=self.max_depth,
+                bids={price: amount for price, amount in levels[BID] if amount},
+                asks={price: amount for price, amount in levels[ASK] if amount},
+            )
         else:
-            delta = levels
+            if symbol not in self._l2_book:
+                return
+            delta = {BID: [], ASK: []}
+            book = self._l2_book[symbol].book
             for side in (ASK, BID):
                 for price, amount in levels[side]:
                     if amount == 0:
                         # for some unknown reason deletes can be repeated in book updates
-                        if price in self._l2_book[symbol].book[side]:
-                            del self._l2_book[symbol].book[side][price]
+                        if price in book[side]:
+                            del book[side][price]
+                            delta[side].append((price, 0))
                     else:
-                        self._l2_book[symbol].book[side][price] = amount
+                        book[side][price] = amount
+                        delta[side].append((price, amount))
 
         await self.book_callback(L2_BOOK, self._l2_book[symbol], timestamp, timestamp=ts, delta=delta)
 
