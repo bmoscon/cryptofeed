@@ -244,11 +244,12 @@ class KrakenFutures(Feed):
         amount = Decimal(msg['qty'])
 
         if amount == 0:
-            delta[s].append((price, 0))
-            del self._l2_book[pair].book[s][price]
+            if price in self._l2_book[pair].book[s]:
+                del self._l2_book[pair].book[s][price]
+                delta[s].append((price, 0))
         else:
-            delta[s].append((price, amount))
             self._l2_book[pair].book[s][price] = amount
+            delta[s].append((price, amount))
 
         ts = self.timestamp_normalize(msg['timestamp']) if 'timestamp' in msg else None
         await self.book_callback(L2_BOOK, self._l2_book[pair], timestamp, timestamp=ts, delta=delta, sequence_number=msg['seq'], raw=msg)
@@ -278,13 +279,14 @@ class KrakenFutures(Feed):
             rate = msg.get('relative_funding_rate')
             predicted = msg.get('relative_funding_rate_prediction', None if 'funding_rate_prediction' in msg else 0)
             mark = msg.get('markPrice')
+            next_funding_time = msg.get('next_funding_rate_time')
 
             f = Funding(
                 self.id,
                 pair,
                 Decimal(mark) if mark is not None else None,
                 Decimal(rate) if rate is not None else None,
-                self.timestamp_normalize(msg['next_funding_rate_time']),
+                self.timestamp_normalize(next_funding_time) if next_funding_time is not None else None,
                 self.timestamp_normalize(msg['time']),
                 predicted_rate=Decimal(predicted) if predicted is not None else None,
                 raw=msg
@@ -293,14 +295,14 @@ class KrakenFutures(Feed):
 
         if not self.subscribed(OPEN_INTEREST, product):
             return
-        oi = msg['openInterest']
-        if pair in self._open_interest_cache and oi == self._open_interest_cache[pair]:
+        oi = msg.get('openInterest')
+        if oi is None or (pair in self._open_interest_cache and oi == self._open_interest_cache[pair]):
             return
         self._open_interest_cache[pair] = oi
         o = OpenInterest(
             self.id,
             pair,
-            oi,
+            Decimal(oi),
             self.timestamp_normalize(msg['time']),
             raw=msg
         )
