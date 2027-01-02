@@ -418,6 +418,12 @@ class OKX(Feed):
             LOG.warning("%s: Unhandled message %s", self.id, msg)
 
     async def subscribe(self, connection: AsyncConnection):
+        l2_chan = self.websocket_channels[L2_BOOK]
+        for pair in (connection.subscription or {}).get(l2_chan, ()):
+            std_pair = self.exchange_symbol_to_std_symbol(pair)
+            self._l2_book.pop(std_pair, None)
+            self.seq_no.pop(std_pair, None)
+
         channels = []
         for chan, pairs in connection.subscription.items():
             if chan == LIQUIDATIONS:
