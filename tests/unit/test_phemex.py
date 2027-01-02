@@ -48,3 +48,103 @@ async def test_monthly_candle_stops_at_the_start_of_the_next_month():
     await feed._candle_p(msg, 0)
 
     assert feed._candles.await_args.args[2][0].stop == 1788220800
+
+
+def _make_book_feed():
+    feed = object.__new__(Phemex)
+    feed.id = Phemex.id
+    feed.max_depth = 0
+    feed._l2_book = {}
+    feed._crossed_run = {}
+    feed.cross_check = False
+    feed.price_scale = {'BTC-USD-PERP': 10 ** 4}
+    feed.size_scale = {'BTC-USD-PERP': 1}
+    feed.exchange_symbol_to_std_symbol = lambda symbol: {
+        'BTCUSD': 'BTC-USD-PERP',
+        'BTCUSDT': 'BTC-USDT-PERP',
+    }[symbol]
+    feed.book_callback = AsyncMock()
+    return feed
+
+
+async def test_v1_incremental_book_before_snapshot_is_ignored():
+    feed = _make_book_feed()
+    msg = {
+        'book': {'asks': [], 'bids': [[345475000, 14340]]},
+        'depth': 30,
+        'sequence': 9047872983,
+        'symbol': 'BTCUSD',
+        'timestamp': 1625329629283990943,
+        'type': 'incremental',
+    }
+
+    await feed._book(msg, 100.0)
+
+    assert 'BTC-USD-PERP' not in feed._l2_book
+    feed.book_callback.assert_not_awaited()
+
+
+async def test_v2_incremental_book_before_snapshot_is_ignored():
+    feed = _make_book_feed()
+    msg = {
+        'depth': 30,
+        'orderbook_p': {'asks': [['64280', '0.093']], 'bids': [['64270.6', '0.233']]},
+        'sequence': 12903876710,
+        'symbol': 'BTCUSDT',
+        'timestamp': 1786993351151333998,
+        'type': 'incremental',
+    }
+
+    await feed._book_p(msg, 100.0)
+
+    assert 'BTC-USDT-PERP' not in feed._l2_book
+    feed.book_callback.assert_not_awaited()
+
+
+async def test_snapshot_filters_zero_quantity_levels():
+    feed = _make_book_feed()
+    snap = {
+        'orderbook_p': {
+            'asks': [['101', '6'], ['102', '0']],
+            'bids': [['100', '5'], ['99', '0']],
+        },
+        'symbol': 'BTCUSDT',
+        'timestamp': 1786993351151333998,
+        'type': 'snapshot',
+    }
+    await feed._book_p(snap, 100.0)
+
+    book = feed._l2_book['BTC-USDT-PERP']
+    assert dict(book.book.bids) == {Decimal('100'): Decimal('5')}
+    assert dict(book.book.asks) == {Decimal('101'): Decimal('6')}
+
+
+async def test_repeated_delete_for_absent_price_is_omitted_from_delta():
+    feed = _make_book_feed()
+    snap = {
+        'orderbook_p': {
+            'asks': [['101', '6']],
+            'bids': [['100', '5']],
+        },
+        'symbol': 'BTCUSDT',
+        'timestamp': 1786993351151333998,
+        'type': 'snapshot',
+    }
+    await feed._book_p(snap, 100.0)
+
+    inc = {
+        'orderbook_p': {
+            'asks': [['102', '0']],
+            'bids': [['99', '0'], ['100', '4']],
+        },
+        'symbol': 'BTCUSDT',
+        'timestamp': 1786993351151334998,
+        'type': 'incremental',
+    }
+    await feed._book_p(inc, 101.0)
+
+    book = feed._l2_book['BTC-USDT-PERP']
+    delta = feed.book_callback.await_args.kwargs['delta']
+    assert delta == {'bid': [(Decimal('100'), Decimal('4'))], 'ask': []}
+    assert dict(book.book.bids) == {Decimal('100'): Decimal('4')}
+    assert dict(book.book.asks) == {Decimal('101'): Decimal('6')}
