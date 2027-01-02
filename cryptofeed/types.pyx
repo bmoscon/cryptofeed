@@ -8,8 +8,45 @@ associated with this software.
 cimport cython
 from decimal import Decimal
 
+from cpython.dict cimport PyDict_Check, PyDict_New, PyDict_SetItem
+from cpython.number cimport PyNumber_Float
+from cpython.object cimport PyObject_Str
+from cpython.ref cimport PyTypeObject
+from cpython.tuple cimport PyTuple_GET_ITEM, PyTuple_GET_SIZE, PyTuple_CheckExact
+
 from cryptofeed.defines import BID, ASK
 from order_book import OrderBook as _OrderBook
+
+
+cdef extern from "Python.h":
+    bint PyUnicode_CheckExact(object o)
+    PyTypeObject* Py_TYPE(object o)
+
+
+cdef extern from *:
+    """
+    static CYTHON_INLINE PyObject* _fast_nb_float(PyObject *o) {
+        if (PyFloat_CheckExact(o)) {
+            Py_INCREF(o);
+            return o;
+        }
+        PyNumberMethods *nm = Py_TYPE(o)->tp_as_number;
+        if (nm != NULL && nm->nb_float != NULL) {
+            PyObject *res = nm->nb_float(o);
+            if (res != Py_NotImplemented) {
+                return res;
+            }
+            Py_DECREF(res);
+        }
+        return PyNumber_Float(o);
+    }
+    """
+    object _fast_nb_float(object o)
+
+
+_DECIMAL_TYPE = Decimal
+_STR_TYPE = str
+_FLOAT_TYPE = float
 
 
 cdef extern from *:
@@ -388,15 +425,329 @@ cdef class OpenInterest:
         return hash(self.__repr__())
 
 
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef dict _side_to_str_keys(object side):
+    cdef Py_ssize_t n = len(side)
+    if n == 0:
+        return PyDict_New()
+    cdef dict out = PyDict_New()
+    cdef object keys = side.keys()
+    cdef Py_ssize_t i
+    cdef object k, v
+    if PyTuple_CheckExact(keys):
+        for i in range(n):
+            k = <object>PyTuple_GET_ITEM(keys, i)
+            v = side[k]
+            PyDict_SetItem(out, PyObject_Str(k), v)
+        return out
+    for k, v in side.items():
+        PyDict_SetItem(out, PyObject_Str(k), v)
+    return out
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef dict _convert_dict_float(dict d):
+    cdef dict out = PyDict_New()
+    cdef object k, v
+    for k, v in d.items():
+        PyDict_SetItem(out, k, _fast_nb_float(v))
+    return out
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef dict _convert_dict_str(dict d):
+    cdef dict out = PyDict_New()
+    cdef object k, v
+    for k, v in d.items():
+        if not PyUnicode_CheckExact(v):
+            v = PyObject_Str(v)
+        PyDict_SetItem(out, k, v)
+    return out
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef dict _convert_dict_decimal(dict d):
+    cdef dict out = PyDict_New()
+    cdef object k, v
+    for k, v in d.items():
+        if Py_TYPE(v) is not <PyTypeObject*>_DECIMAL_TYPE:
+            v = Decimal(v)
+        PyDict_SetItem(out, k, v)
+    return out
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef dict _convert_dict_generic(dict d, object numeric_type):
+    cdef dict out = PyDict_New()
+    cdef object k, v
+    for k, v in d.items():
+        PyDict_SetItem(out, k, numeric_type(v))
+    return out
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef dict _side_to_float(object side):
+    cdef Py_ssize_t n = len(side)
+    if n == 0:
+        return PyDict_New()
+    cdef dict out = PyDict_New()
+    cdef object keys = side.keys()
+    cdef Py_ssize_t i
+    cdef object k, v
+    if PyTuple_CheckExact(keys):
+        for i in range(n):
+            k = <object>PyTuple_GET_ITEM(keys, i)
+            v = side[k]
+            k = _fast_nb_float(k)
+            if PyDict_Check(v):
+                v = _convert_dict_float(v)
+            else:
+                v = _fast_nb_float(v)
+            PyDict_SetItem(out, k, v)
+        return out
+    for k, v in side.items():
+        k = _fast_nb_float(k)
+        if PyDict_Check(v):
+            v = _convert_dict_float(v)
+        else:
+            v = _fast_nb_float(v)
+        PyDict_SetItem(out, k, v)
+    return out
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef dict _side_to_decimal_str(object side):
+    cdef Py_ssize_t n = len(side)
+    if n == 0:
+        return PyDict_New()
+    cdef dict out = PyDict_New()
+    cdef object keys = side.keys()
+    cdef Py_ssize_t i
+    cdef object k, v
+    cdef PyTypeObject* dec_type = <PyTypeObject*>_DECIMAL_TYPE
+    if PyTuple_CheckExact(keys):
+        for i in range(n):
+            k = <object>PyTuple_GET_ITEM(keys, i)
+            v = side[k]
+            if Py_TYPE(k) is dec_type:
+                k = PyObject_Str(k)
+            else:
+                k = PyObject_Str(Decimal(k))
+            if PyDict_Check(v):
+                v = _convert_dict_decimal(v)
+            elif Py_TYPE(v) is not dec_type:
+                v = Decimal(v)
+            PyDict_SetItem(out, k, v)
+        return out
+    for k, v in side.items():
+        if Py_TYPE(k) is dec_type:
+            k = PyObject_Str(k)
+        else:
+            k = PyObject_Str(Decimal(k))
+        if PyDict_Check(v):
+            v = _convert_dict_decimal(v)
+        elif Py_TYPE(v) is not dec_type:
+            v = Decimal(v)
+        PyDict_SetItem(out, k, v)
+    return out
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef dict _side_to_str(object side):
+    cdef Py_ssize_t n = len(side)
+    if n == 0:
+        return PyDict_New()
+    cdef dict out = PyDict_New()
+    cdef object keys = side.keys()
+    cdef Py_ssize_t i
+    cdef object k, v
+    if PyTuple_CheckExact(keys):
+        for i in range(n):
+            k = <object>PyTuple_GET_ITEM(keys, i)
+            v = side[k]
+            if not PyUnicode_CheckExact(k):
+                k = PyObject_Str(k)
+            if PyDict_Check(v):
+                v = _convert_dict_str(v)
+            elif not PyUnicode_CheckExact(v):
+                v = PyObject_Str(v)
+            PyDict_SetItem(out, k, v)
+        return out
+    for k, v in side.items():
+        if not PyUnicode_CheckExact(k):
+            k = PyObject_Str(k)
+        if PyDict_Check(v):
+            v = _convert_dict_str(v)
+        elif not PyUnicode_CheckExact(v):
+            v = PyObject_Str(v)
+        PyDict_SetItem(out, k, v)
+    return out
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef dict _side_to_generic(object side, object numeric_type):
+    cdef Py_ssize_t n = len(side)
+    if n == 0:
+        return PyDict_New()
+    cdef dict out = PyDict_New()
+    cdef object keys = side.keys()
+    cdef Py_ssize_t i
+    cdef object k, v
+    if PyTuple_CheckExact(keys):
+        for i in range(n):
+            k = <object>PyTuple_GET_ITEM(keys, i)
+            v = side[k]
+            if PyDict_Check(v):
+                v = _convert_dict_generic(v, numeric_type)
+            else:
+                v = numeric_type(v)
+            PyDict_SetItem(out, numeric_type(k), v)
+        return out
+    for k, v in side.items():
+        if PyDict_Check(v):
+            v = _convert_dict_generic(v, numeric_type)
+        else:
+            v = numeric_type(v)
+        PyDict_SetItem(out, numeric_type(k), v)
+    return out
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef dict _book_to_str_keys(object book):
+    return {BID: _side_to_str_keys(book.bids), ASK: _side_to_str_keys(book.asks)}
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef dict _book_to_float(object book):
+    return {BID: _side_to_float(book.bids), ASK: _side_to_float(book.asks)}
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef dict _book_to_decimal_str(object book):
+    return {BID: _side_to_decimal_str(book.bids), ASK: _side_to_decimal_str(book.asks)}
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef dict _book_to_str(object book):
+    return {BID: _side_to_str(book.bids), ASK: _side_to_str(book.asks)}
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef dict _book_to_generic(object book, object numeric_type):
+    return {BID: _side_to_generic(book.bids, numeric_type), ASK: _side_to_generic(book.asks, numeric_type)}
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef list _convert_delta_entries(object entries, object numeric_type):
+    cdef Py_ssize_t n = len(entries)
+    if n == 0:
+        return []
+    cdef list out = [None] * n
+    cdef Py_ssize_t i
+    cdef object entry, a, b
+    cdef bint is_float = numeric_type is _FLOAT_TYPE
+    cdef bint is_str = numeric_type is _STR_TYPE
+    cdef bint is_dec = numeric_type is _DECIMAL_TYPE
+    cdef PyTypeObject* dec_type = <PyTypeObject*>_DECIMAL_TYPE
+    for i, entry in enumerate(entries):
+        if PyTuple_CheckExact(entry) and PyTuple_GET_SIZE(entry) == 2:
+            a = <object>PyTuple_GET_ITEM(entry, 0)
+            b = <object>PyTuple_GET_ITEM(entry, 1)
+            if is_float:
+                if Py_TYPE(a) is dec_type:
+                    a = _fast_nb_float(a)
+                if Py_TYPE(b) is dec_type:
+                    b = _fast_nb_float(b)
+            elif is_str:
+                if Py_TYPE(a) is dec_type:
+                    a = PyObject_Str(a)
+                if Py_TYPE(b) is dec_type:
+                    b = PyObject_Str(b)
+            elif is_dec:
+                pass
+            else:
+                if Py_TYPE(a) is dec_type:
+                    a = numeric_type(a)
+                if Py_TYPE(b) is dec_type:
+                    b = numeric_type(b)
+            out[i] = (a, b)
+        else:
+            if is_float:
+                out[i] = tuple(_fast_nb_float(v) if Py_TYPE(v) is dec_type else v for v in entry)
+            elif is_str:
+                out[i] = tuple(PyObject_Str(v) if Py_TYPE(v) is dec_type else v for v in entry)
+            elif is_dec:
+                out[i] = tuple(entry)
+            else:
+                out[i] = tuple(numeric_type(v) if Py_TYPE(v) is dec_type else v for v in entry)
+    return out
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef dict _convert_delta(dict book_delta, object numeric_type):
+    return {
+        BID: _convert_delta_entries(book_delta[BID], numeric_type),
+        ASK: _convert_delta_entries(book_delta[ASK], numeric_type),
+    }
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+cdef bint _books_equal(object book_a, object book_b) except -1:
+    if book_a is book_b:
+        return True
+    cdef object bids_a = book_a.bids
+    cdef object asks_a = book_a.asks
+    cdef object bids_b = book_b.bids
+    cdef object asks_b = book_b.asks
+    cdef Py_ssize_t nb = len(bids_a)
+    cdef Py_ssize_t na = len(asks_a)
+    if nb != len(bids_b) or na != len(asks_b):
+        return False
+    if nb:
+        if bids_a.index(0) != bids_b.index(0):
+            return False
+        if nb > 1 and bids_a.index(-1) != bids_b.index(-1):
+            return False
+    if na:
+        if asks_a.index(0) != asks_b.index(0):
+            return False
+        if na > 1 and asks_a.index(-1) != asks_b.index(-1):
+            return False
+    return bids_a.to_dict() == bids_b.to_dict() and asks_a.to_dict() == asks_b.to_dict()
+
+
 def _string_keys(book: dict) -> dict:
-    return {side: {str(price): size for price, size in levels.items()} for side, levels in book.items()}
+    return {side: _side_to_str_keys(levels) for side, levels in book.items()}
 
 
 def _decimal_keys(levels):
     # to_dict() writes price keys as strings, and the book would sort them as text
     if not levels:
         return levels
-    return {Decimal(price) if isinstance(price, str) else price: level for price, level in levels.items()}
+    cdef dict out = PyDict_New()
+    cdef object price, level
+    for price, level in levels.items():
+        if PyUnicode_CheckExact(price):
+            price = Decimal(price)
+        PyDict_SetItem(out, price, level)
+    return out
 
 
 cdef class OrderBook:
@@ -431,14 +782,12 @@ cdef class OrderBook:
             ob.delta = data['delta']
         return ob
 
-    def _delta(self, book_delta: dict, numeric_type) -> dict:
-        return {
-            BID: [tuple([numeric_type(v) if isinstance(v, Decimal) else v for v in value]) for value in book_delta[BID]],
-            ASK: [tuple([numeric_type(v) if isinstance(v, Decimal) else v for v in value]) for value in book_delta[ASK]]
-        }
+    cpdef dict _delta(self, book_delta: dict, numeric_type):
+        return _convert_delta(book_delta, numeric_type)
 
     def to_dict(self, delta=False, numeric_type=None, none_to=False) -> dict:
         with cython.critical_section(self):
+            book = self.book
             book_delta = self.delta
             timestamp = self.timestamp
             sequence_number = self.sequence_number
@@ -448,28 +797,27 @@ cdef class OrderBook:
         assert checksum is None or isinstance(checksum, (str, int))
         assert timestamp is None or isinstance(timestamp, float)
 
-        def helper(x):
-            if isinstance(x, dict):
-                return {k: numeric_type(v) for k, v in x.items()}
-            else:
-                return numeric_type(x)
-
         if delta:
-            if numeric_type is None:
+            if numeric_type is None or not book_delta:
                 data = {'exchange': self.exchange, 'symbol': self.symbol, 'delta': book_delta, 'timestamp': timestamp}
             else:
-                data = {'exchange': self.exchange, 'symbol': self.symbol, 'delta': self._delta(book_delta, numeric_type) if book_delta else None, 'timestamp': timestamp}
+                data = {'exchange': self.exchange, 'symbol': self.symbol, 'delta': _convert_delta(book_delta, numeric_type), 'timestamp': timestamp}
             return data if not none_to else convert_none_values(data, none_to)
 
         if numeric_type is None:
-            book_dict = _string_keys(self.book.to_dict())
-            data = {'exchange': self.exchange, 'symbol': self.symbol, 'book': book_dict, 'delta': book_delta, 'timestamp': timestamp}
+            data = {'exchange': self.exchange, 'symbol': self.symbol, 'book': _book_to_str_keys(book), 'delta': book_delta, 'timestamp': timestamp}
             return data if not none_to else convert_none_values(data, none_to)
 
-        book_dict = self.book.to_dict(to_type=helper)
-        if numeric_type is Decimal:
-            book_dict = _string_keys(book_dict)
-        data = {'exchange': self.exchange, 'symbol': self.symbol, 'book': book_dict, 'delta': self._delta(book_delta, numeric_type) if book_delta else None, 'timestamp': timestamp}
+        if numeric_type is _FLOAT_TYPE:
+            book_dict = _book_to_float(book)
+        elif numeric_type is _DECIMAL_TYPE:
+            book_dict = _book_to_decimal_str(book)
+        elif numeric_type is _STR_TYPE:
+            book_dict = _book_to_str(book)
+        else:
+            book_dict = _book_to_generic(book, numeric_type)
+
+        data = {'exchange': self.exchange, 'symbol': self.symbol, 'book': book_dict, 'delta': _convert_delta(book_delta, numeric_type) if book_delta else None, 'timestamp': timestamp}
         return data if not none_to else convert_none_values(data, none_to)
 
     def __repr__(self):
@@ -478,12 +826,23 @@ cdef class OrderBook:
         return f"exchange: {self.exchange} symbol: {self.symbol} book: {self.book} timestamp: {timestamp}"
 
     def __eq__(self, cmp):
+        if not isinstance(cmp, OrderBook):
+            return NotImplemented
         with cython.critical_section(self):
+            book = self.book
             book_delta = self.delta
             timestamp = self.timestamp
             sequence_number = self.sequence_number
             checksum = self.checksum
-        return self.exchange == cmp.exchange and self.symbol == cmp.symbol and book_delta == cmp.delta and timestamp == cmp.timestamp and sequence_number == cmp.sequence_number and checksum == cmp.checksum and self.book.to_dict() == cmp.book.to_dict()
+        return (
+            self.exchange == cmp.exchange
+            and self.symbol == cmp.symbol
+            and timestamp == cmp.timestamp
+            and sequence_number == cmp.sequence_number
+            and checksum == cmp.checksum
+            and book_delta == cmp.delta
+            and _books_equal(book, cmp.book)
+        )
 
     def __hash__(self):
         return hash(self.__repr__())
